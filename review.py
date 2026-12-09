@@ -12,7 +12,7 @@ OFFLINE = dict(LLM_ENABLE_API='false', COMPLAINT_ENABLE_LIVE='false',
                LANGCHAIN_TRACING_V2='false')
 def read(path):
     return json.loads(path.read_text(encoding='utf-8'))
-def create_review(database, port=8790):
+def create_review(database, port=8790, *, live_driver=None):
     os.environ.update(OFFLINE)
     from fastapi import HTTPException
     from fastapi.responses import HTMLResponse
@@ -22,7 +22,8 @@ def create_review(database, port=8790):
     web = ROOT / 'web-client/dist'
     if not (web / 'index.html').exists():
         raise FileNotFoundError('Build the React review client with npm.cmd run build first.')
-    app = create(database, web, port=port, policy_overlays=read(EVIDENCE / 'store-review-policy.json'))
+    app = create(database, web, port=port, policy_overlays=read(EVIDENCE / 'store-review-policy.json'),
+                 live_driver=live_driver)
     archive = read(EVIDENCE / 'cohort-results.json')
     rows = []
     archived_runs = []

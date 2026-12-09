@@ -16,7 +16,7 @@ SOURCE = "Relay Store 业务记录"
 SHIPMENT_STATE = {
     "processing": "订单正在备货，尚未发出。",
     "shipped": "包裹已发出，尚未签收。",
-    "delivered": "订单已收货。",
+    "delivered": "配送记录显示已签收。",
     "cancelled": "订单已取消。",
 }
 REQUEST_STATES = {"received": "已登记，等待客服核查", "under_review": "客服正在核查", "completed": "核查已办结"}
@@ -103,6 +103,8 @@ class RelayStore(Mapping):
         shipment = shipments[0] if shipments else None
         if row["status"] == "pickup" and shipment and shipment["location"]:
             delivery = f"包裹已到{shipment['location']}，尚未签收。"
+        elif row["status"] == "shipped" and shipment and shipment["location"]:
+            delivery = f"包裹已发出，最后一条物流记录在{shipment['location']}，尚未签收。"
         else:
             delivery = SHIPMENT_STATE.get(row["status"], "目前没有已确认的配送进度。")
         return dict(order, label=row["label"] or f"{primary['name']} · {order_id}",

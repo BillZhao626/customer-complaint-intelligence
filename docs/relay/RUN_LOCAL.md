@@ -13,3 +13,7 @@
 客服审批依据当前草稿的版本、正文哈希及已保存的审批事件。质量检查的输出是独立的门禁证据。回传由本地审批后的同一草稿产生，管理端只读该会话的审计投影。客户侧显示客服回复正文，客服与管理端保留回执。
 
 浏览器回归可在离线实例中运行 `node scripts/verify_relay_browser.cjs 8792 .local/p4/relay-portfolio .local/relay-browser`。Node 需要已有的 `playwright-core`，也可以通过 `RELAY_PLAYWRIGHT` 指定其模块路径。检查包内档案运行 `python -B verify_review.py`。
+
+需要复跑经过批准的真实模型开发对照时，同时提供本机 `--casebook`、`--ledger` 和 `--live-env`，用 `--phase` 限定数据分区。真实邮件和聊天只接收已冻结并允许该用途的精确正文。已封存的账本可读历史记录，启动普通产品时使用默认离线路径。
+
+完整对照及现场浏览器验证分别由 `python -B -m scripts.relay_compare` 与 `node scripts/verify_relay_live.cjs` 提供。病例和浏览器轨迹由本地交付证据目录获取。模型调用必须遵循原任务的请求、费用及数据权限。
