@@ -10,8 +10,11 @@ type Order = {id: string; label: string};
 type State = {revision: number; object: string | null; orders: Order[]; busy: boolean;
   route: string | null; intent: Intent | null; material: {status: string} | null; status: string | null; live: boolean};
 type Fact = {key: string; text: string; value: string; source: string; as_of: string; order: string; in_reply?: boolean};
+type BusinessRequest = {
+  request_id: string; order_id: string; status_text: string; receipt_id: string;
+};
 type Timeline = Partial<State> & {seq: number; time: string; kind: string; text?: string;
-  author?: string; source?: string; label?: string; stage?: string; material_label?: string; operation?: string; fact?: Fact; receipt?: string};
+  author?: string; source?: string; label?: string; stage?: string; material_label?: string; operation?: string; fact?: Fact; receipt?: string; business?: BusinessRequest};
 type Snapshot = {session: string; events: Timeline[]; cursor: number; state: State};
 type Role = 'staff' | 'management';
 const STATUS: Record<string, string> = {confirmed: '诉求已确认', registered: '已登记本地核查', handoff_pending:'正在登记',
@@ -36,6 +39,29 @@ function Wordmark() {
   return <div className="m2-brand"><span className="m2-mark" aria-hidden="true">r<span>·</span></span><div>
     <b>Relay 服务</b><small>客户支持</small>
   </div></div>;
+}
+
+const factLabels: Record<string,string> = {
+  inventory: '库存', delivery: '配送', refund: '退款', product: '商品资料', order: '订单', policy: '售后政策', eligibility: '售后资格',
+};
+
+function RequestReceipt({initial}: {initial: BusinessRequest}) {
+  const [row,setRow] = useState(initial);
+  const [error,setError] = useState('');
+  const [busy,setBusy] = useState(false);
+  async function update() {
+    setBusy(true); setError('');
+    try { setRow(await request<BusinessRequest>('/api/customer/requests/'+encodeURIComponent(row.request_id))); }
+    catch (failure) { setError(messageOf(failure)); }
+    finally { setBusy(false); }
+  }
+  return <section className="m2-card" aria-label="核查申请">
+    <h3>核查申请已登记</h3>
+    <p role="status">{row.status_text}</p>
+    <p><small>申请 {row.request_id} · 回执 {row.receipt_id}</small></p>
+    <button type="button" disabled={busy} onClick={()=>void update()}>查看核查进度</button>
+    {error&&<p role="alert">{error}</p>}
+  </section>;
 }
 
 function OrderChooser({state, choose, disabled}: {state: State; choose: (id: string)=>void; disabled: boolean}) {
@@ -228,14 +254,16 @@ export function CustomerChat() {
           {visible.map(event=>{
             if (event.kind === 'offer') return event.seq === offer?.seq ?
               <React.Fragment key={event.seq}>{controls()}</React.Fragment> : null;
+            if (event.kind === 'business_request' && event.business) return <RequestReceipt
+              key={event.seq} initial={event.business}/>;
             if (event.kind === 'service_fact' && event.fact?.in_reply) return <details className="m2-fact" key={event.seq}
               data-fact={event.fact.key} data-seq={event.seq}>
-              <summary>{event.fact.key==='inventory'?'库存依据':event.fact.key==='delivery'?'配送依据':'售后资格依据'}</summary>
+              <summary>{(factLabels[event.fact.key]??'业务记录')+'依据'}</summary>
               <p>{event.fact.text}</p><small>{[event.fact.order,event.fact.source,event.fact.as_of].filter(Boolean).join(' · ')}</small>
             </details>;
             if (event.kind === 'service_fact' && event.fact) return <article className="m2-fact" key={event.seq}
               data-fact={event.fact.key} data-seq={event.seq}>
-              <header><strong>{event.fact.key==='inventory'?'库存记录':'售后资格'}</strong><span>{event.fact.order}</span></header>
+              <header><strong>{factLabels[event.fact.key]??'业务记录'}</strong><span>{event.fact.order}</span></header>
               <p>{event.fact.text}</p><small>{event.fact.source} · {event.fact.as_of}</small>
             </article>;
             if (event.kind !== 'message') return <div className="m2-timeline-note" key={event.seq}>
@@ -278,7 +306,7 @@ type Ticket = {id: string; label: string; status: string; preview: string};
 type StaffDetail = {ticket: string; label: string; object: string; original: string; subsequent: string[]; intent: Intent;
   material: {status: string} | null; analysis: {issues: {issue_id: string; object_name: string; business_process: string;
     sentiment: string; evidence: string[]}[]} | null; verification: {text: string; at: string} | null; revision: number;
-  version: number; workflow: string; status: string; review: {approved: boolean; version: number; approved_revision: number | null}; quality: {status: string; safety_review_required: boolean;
+  version: number; workflow: string; status: string; business?: BusinessRequest | null; review: {approved: boolean; version: number; approved_revision: number | null}; quality: {status: string; safety_review_required: boolean;
   findings: {finding_id: string; code: string; quote: string}[]}; draft: {body: string} | null; receipt: {receipt_id:string} | null; taken: boolean};
 const CHECKS = {facts_evidence: '事实和证据可核查', authority_privacy: '处理范围和权限正确', all_issues: '保留当前诉求及条件', safety:'已经处理安全注意事项'};
 
@@ -464,6 +492,9 @@ export function StaffDesk({showConversation}: {showConversation: () => void}) {
           <h3 className="b5-section-label">当前处理范围</h3>
           <p><b>{item.intent.goal}</b>{item.intent.size && <> · {item.intent.size}</>}</p>
           {item.intent.condition && <p>{item.intent.condition}</p>}
+          {item.business && <article className="b5-evidence">
+            <h3>售后核查申请</h3><p>{item.business.status_text}</p><small>{item.business.request_id} · {item.business.receipt_id}</small>
+          </article>}
           {verification && <article className="b5-evidence"><h3>核查结果</h3><p>{verification.text}</p></article>}
           {item.analysis?.issues.map(issue => <article className="b5-evidence" key={issue.issue_id}>
             <h3>{issue.object_name}</h3><p>{chatLabel(issue.business_process)} · {ISSUE_SENTIMENT[issue.sentiment] ?? "情绪待明确"}</p>

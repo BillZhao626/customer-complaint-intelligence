@@ -9,6 +9,7 @@ from src.application.p5b8_product import make_run
 from src.application.p5b8r1_contracts import analysis_system, parse_outcome
 from src.application.product_quality import dangerous_instruction, positive
 from src.application.service_triage import explicit_human_request
+from src.application.p7_m2_service_facts import READ_KEYS
 from src.domain.contracts import EmailInput, digest, idempotency_key
 
 BUILD = "p7-m2-customer-chat-1"
@@ -87,6 +88,9 @@ def decide(order, scope, texts, analysis, *, facts=()):
             r"但是|不过|投诉|\bbut\b|\?|？", current, re.I):
         thanks = "谢谢你特意告诉我们，也很高兴这次的包装让你满意。" if "包装" in current else "谢谢你的肯定和反馈！"
         return dict(route="praise", instruction=thanks, allowed_reply=[thanks])
+    if facts and all(fact["key"] in READ_KEYS for fact in facts):
+        answer = " ".join(fact["text"] for fact in facts)
+        return dict(route="direct", instruction=answer, service_facts=list(facts))
     issues = (analysis or {}).get("issues", [])
     shipping = not re.search(AFTER_SALES, current, re.I) and (re.search(TRACKING, current, re.I)
         or bool(issues) and all(item["business_process"] == "delivery/logistics issue" for item in issues))

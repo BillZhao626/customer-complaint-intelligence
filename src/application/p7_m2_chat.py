@@ -17,6 +17,7 @@ from src.application.p5b8r1_contracts import parse_outcome
 from src.application.p5b8r1_guard import assess
 from src.application.product_workflow import Conflict
 from src.domain.contracts import digest
+from src.infrastructure.relay_store import RelayStore
 
 LOGGER = logging.getLogger(__name__)
 ERROR_COPY = "这次暂时没能生成回复。你已发出的内容会保留，可以继续补充，或转本地人工。"
@@ -70,7 +71,8 @@ class Chat:
         self.path = path
         self.product = product
         self.orders = orders
-        self.progressive = any(order.get("service") for order in orders.values())
+        self.retail = orders if isinstance(orders, RelayStore) else None
+        self.progressive = self.retail is not None or any(order.get("service") for order in orders.values())
         self.provider = provider
         self.allowed = frozenset(allowed)
         self.phase = phase
@@ -103,6 +105,7 @@ class Chat:
     def connect(self, *, write=False):
         db = sqlite3.connect(self.path, timeout=12)
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
         try:
             with db:
                 if write:
@@ -144,7 +147,8 @@ class Chat:
         current = self.current(state)
         material = current["material"]
         return dict(revision=state["revision"], object=state["object"] or None,
-                    orders=[dict(id=id, label=self.orders[id]["label"]) for id in state["granted"]],
+                    orders=self.retail.order_cards(state["granted"]) if self.retail is not None else
+                    [dict(id=id, label=self.orders[id]["label"]) for id in state["granted"]],
                     busy=bool(state["pending"]), route=current["route"], intent=current["intent"],
                     material=material and dict(status=material["status"]),
                     status=current.get("status"), live=self.provider is not None)
@@ -208,19 +212,24 @@ class Chat:
                     raise Conflict("conversation capacity reached")
                 scope["texts"].append(text)
                 self.event(db, session, "message", author="customer", text=text, object=state["object"])
-                if scope.get("status") == "replied":
-                    scope.update(ticket=None, status=None, intent=None)
-                if scope.get("status") == "withdrawn":
-                    scope.update(status=None, intent=None)
-                if scope["ticket"]:
-                    scope["route"] = "registered"
-                    sync = scope["ticket"]
-                    db.execute("""UPDATE chat_tickets SET record=json_set(
-                        record, '$.verification', json('null'),
-                        '$.supplement_count', coalesce(json_extract(record,'$.supplement_count'),0)+1)
-                        WHERE id=?""", (sync,))
+                store_request = None
+                if self.retail is not None and state["object"] and service.REQUEST_STATUS.search(text):
+                    store_request = self.retail.latest_request(db, session, state["object"])
+                if store_request:
+                    self.event(db, session, "message", author="assistant", object=state["object"],
+                               source="sandbox_record", text=f"这笔核查申请{store_request['status_text']}。")
                 else:
-                    scheduled = self.queue_turn(db, session, state, operation)
+                    if scope.get("status") in ("replied", "withdrawn"):
+                        scope.update(ticket=None, status=None, intent=None)
+                    if scope["ticket"]:
+                        scope["route"] = "registered"
+                        sync = scope["ticket"]
+                        db.execute("""UPDATE chat_tickets SET record=json_set(
+                            record, '$.verification', json('null'),
+                            '$.supplement_count', coalesce(json_extract(record,'$.supplement_count'),0)+1)
+                            WHERE id=?""", (sync,))
+                    else:
+                        scheduled = self.queue_turn(db, session, state, operation)
             elif action == "bind":
                 id = payload["object"]
                 if id not in state["granted"]:
@@ -311,6 +320,11 @@ class Chat:
             analysis_id=scope["analysis_id"], live=self.provider is not None,
             registered=action == "confirm", want_human=True, confirmed_revision=state["revision"],
             created=now(), supplement_count=0, verification=None, receipt=None)
+        if action == "confirm" and self.retail is not None:
+            ticket["business"] = self.retail.register_check(
+                db, session=session, operation=operation, order_id=object_id, intent=ticket["intent"],
+                revision=state["revision"], material=ticket["material"], timestamp=ticket["created"])
+            self.event(db, session, "business_request", object=object_id, business=ticket["business"])
         scope["ticket"] = ticket["id"]
         db.execute("INSERT INTO chat_tickets VALUES (?,?,?,?,?,NULL)",
                    (ticket["id"], session, object_id, ticket["created"], encode(ticket)))
@@ -529,7 +543,8 @@ class Chat:
         return dict(ticket=id, case_id=row["case_id"], status=record["staff_summary"]["status"], label=record["label"],
                     object=record["object"], original=record["email"]["body"], subsequent=post_confirmation,
                     intent=record["intent"], material=record["material"], analysis=record["analysis"],
-                    verification=record["verification"], revision=case["revision"], version=case["current_version"],
+                    verification=record["verification"], business=record.get("business"),
+                    revision=case["revision"], version=case["current_version"],
                     workflow=case["state"], review=review_status(case),
                     quality=review_gate(case["quality"]), draft=staff_draft(case["draft"]), receipt=case["receipt"],
                     taken=any(e["action"] == "take_over" for e in case["events"]))
@@ -610,7 +625,17 @@ class Chat:
         ticket["verification"] = dict(operation=operation, at=now(), actor=actor, text=detail,
                                       receipt_id=uuid4().hex, source="sandbox_order_and_material_record", facts=facts)
         with self.connect(write=True) as db:
+            if self.retail is not None and ticket.get("business"):
+                row = db.execute("SELECT session FROM chat_tickets WHERE id=?", (id,)).fetchone()
+                ticket["business"] = self.retail.mark_under_review(
+                    db, row["session"], ticket["business"]["request_id"], now())
             db.execute("UPDATE chat_tickets SET record=? WHERE id=?", (encode(ticket), id))
+
+    def request_progress(self, session, request_id):
+        if self.retail is None:
+            raise KeyError(request_id)
+        with self.connect() as db:
+            return self.retail.request_for_session(db, session, request_id)
 
     def verification_summary(self, order, ticket):
         material = ticket["material"]

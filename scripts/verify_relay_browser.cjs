@@ -13,6 +13,8 @@ const inputs = {
   B: '新买的圆领上衣标的是114，量起来只有108，穿得很紧。如果能换的话我想换 XL。',
   'B-followup': '先帮我看下 XL 库存和换货资格，能换我再决定，先不寄回。',
   D12: '这个款式 L 还有货吗？',
+  REF: '这笔退款怎么还没到，帮我看看做到哪一步了？',
+  PACK: '我拍了两双，收到一双，是不是少发了？',
   C: '针织衫拆开才看到袖口脱线，订单上的售后按钮点不开。如果还能换，我想换同款。',
 };
 
@@ -108,10 +110,23 @@ async function main() {
     await c.getByLabel('办理条件').fill('先核对资格和 XL 库存，未确认前不寄回');
     await btn(c,'保存修改').click();
     await choose(c,'轻便帆布包');
-    assert.equal(await c.locator('[data-fact]').count(),0);
+    assert.equal(await c.locator('[data-fact=inventory], [data-fact=eligibility]').count(),0);
     await choose(c,'圆领上衣');
+    const confirmation = c.waitForResponse(r=>r.url().endsWith('/api/customer/operations')
+      && r.request().method()==='POST' && r.request().postDataJSON()?.action==='confirm');
     await btn(c,'确认并登记核查').click();
+    const confirmed = await confirmation;
+    const requestBody = confirmed.request().postDataJSON();
+    const replay = await c.request.post(origin+'/api/customer/operations',{headers:{Origin:origin},data:requestBody});
+    assert.deepEqual(await replay.json(),await confirmed.json());
     await c.getByText('已登记本地核查，等待客服处理。',{exact:false}).waitFor();
+    const businessEvent = (await snap(c)).events.find(e=>e.kind==='business_request');
+    const registered = await get(c,'/api/customer/requests/'+businessEvent.business.request_id);
+    assert.equal(registered.status,'received');
+    assert.equal(registered.order_id,'TOP-1158');
+    assert.match(registered.customer_condition,/先核对资格/);
+    assert.equal((await staff.request.get(origin+'/api/customer/requests/'+registered.request_id)).status(),401);
+    await shot(c,'04b-customer-store-request');
     await unlock(staff,'staff');
     await staff.getByRole('navigation',{name:'主导航'}).waitFor();
     await btn(staff,'客户聊天').click();
@@ -140,6 +155,12 @@ async function main() {
     assert.ok(report.paths.staff.receipt?.receipt_id);
     assert.equal(report.paths.staff.receipt.version,report.paths.staff.review.version);
     assert.equal(report.paths.staff.review.approved,true);
+    const requestControl = c.getByRole('region',{name:'核查申请'});
+    await requestControl.getByRole('button',{name:'查看核查进度'}).click();
+    await requestControl.getByText('客服正在核查',{exact:true}).waitFor();
+    report.paths.storeRequest = await get(c,'/api/customer/requests/'+registered.request_id);
+    assert.equal(report.paths.storeRequest.receipt_id,registered.receipt_id);
+    assert.equal(report.paths.storeRequest.status,'under_review');
     await c.locator('.m2-message.m2-staff').getByText(report.paths.staff.draft.body,{exact:true}).waitFor();
     const customerRecord = (await snap(c)).events.find(e=>e.receipt===report.paths.staff.receipt.receipt_id);
     assert.equal(customerRecord.object,report.paths.staff.object);
@@ -157,7 +178,9 @@ async function main() {
     await staff.getByLabel('关闭新分析').click();
     await shot(staff,'07-original-inbox');
     await mobile.goto(origin+'/customer/');
+    await mobile.getByRole('heading',{name:'你好，有什么可以帮你？'}).waitFor();
     await choose(mobile,'圆领上衣');
+    assert.equal((await mobile.request.get(origin+'/api/customer/requests/'+registered.request_id)).status(),404);
     report.paths.alternative=await send(mobile,'D12',{firstFact:'inventory'});
     assert.match(report.paths.alternative.firstRead.text,/L 无货.*XXL/s);
     assert.equal(report.paths.alternative.state.route,'direct');
@@ -171,6 +194,13 @@ async function main() {
     await shot(mobile,'09-narrow-closed');
     await btn(mobile,'撤回待确认诉求').click();
     await mobile.getByText('已撤回待确认诉求，未创建本地核查登记。',{exact:false}).waitFor();
+    await choose(c,'REF-4401');
+    report.paths.refund=await send(c,'REF');
+    assert.match(report.paths.refund.reply.text,/¥62\.00.*处理中/);
+    await shot(c,'09b-refund-progress');
+    await choose(c,'RJT-301');
+    report.paths.partialShipment=await send(c,'PACK');
+    assert.match(report.paths.partialShipment.reply.text,/×2.*发运记录关联 1 件/);
     await unlock(manager,'management');
     await manager.getByRole('link',{name:'客户聊天',exact:true}).click();
     await manager.getByRole('heading',{name:'投诉事项来源'}).waitFor();

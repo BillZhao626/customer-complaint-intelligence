@@ -1,0 +1,163 @@
+"""SQLite order and service records for a single, isolated Relay Store instance."""
+
+from collections.abc import Mapping
+from contextlib import closing
+from datetime import date
+from hashlib import sha256
+from pathlib import Path
+import sqlite3
+from uuid import uuid4
+
+from src.domain.contracts import digest
+from src.infrastructure.relay_store_seed import AS_OF, DEMO_CUSTOMER, seed
+
+SCHEMA = Path(__file__).with_suffix(".sql")
+SOURCE = "Relay Store 业务记录"
+SHIPMENT_STATE = {
+    "processing": "订单正在备货，尚未发出。",
+    "shipped": "包裹已发出，尚未签收。",
+    "delivered": "订单已收货。",
+    "cancelled": "订单已取消。",
+}
+REQUEST_STATES = {"received": "已登记，等待客服核查", "under_review": "客服正在核查", "completed": "核查已办结"}
+
+
+def availability(quantity):
+    if quantity is None:
+        return "unknown"
+    return "available" if quantity > 0 else "unavailable"
+
+
+class RelayStore(Mapping):
+    """Expose only orders belonging to the local demo customer."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        with closing(self.connect()) as db:
+            db.executescript(SCHEMA.read_text(encoding="utf-8"))
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                if not db.execute("SELECT 1 FROM store_metadata WHERE name='seed'").fetchone():
+                    seed(db)
+                    db.execute("INSERT INTO store_metadata VALUES ('seed','relay-store-1')")
+
+    def connect(self):
+        db = sqlite3.connect(self.path, timeout=12)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        return db
+
+    def __iter__(self):
+        with closing(self.connect()) as db:
+            ids = db.execute("""SELECT id FROM store_orders WHERE customer_id=?
+                              ORDER BY label IS NULL, id""", (DEMO_CUSTOMER,)).fetchall()
+        return iter(row["id"] for row in ids)
+
+    def __len__(self):
+        with closing(self.connect()) as db:
+            return db.execute("SELECT count(*) FROM store_orders WHERE customer_id=?",
+                              (DEMO_CUSTOMER,)).fetchone()[0]
+
+    def order_cards(self, granted):
+        with closing(self.connect()) as db:
+            rows = db.execute("""SELECT o.id, o.label, p.name FROM store_orders o
+                JOIN store_order_items i ON i.order_id=o.id AND i.line_id=1
+                JOIN store_skus s ON s.id=i.sku_id JOIN store_products p ON p.id=s.product_id
+                WHERE o.customer_id=? ORDER BY o.label IS NULL, o.id""", (DEMO_CUSTOMER,)).fetchall()
+        allowed = set(granted)
+        return [dict(id=row["id"], label=row["label"] or f"{row['name']} · {row['id']}")
+                for row in rows if row["id"] in allowed]
+
+    def __getitem__(self, order_id):
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN")
+            row = db.execute("""SELECT o.*, l.name AS store_name FROM store_orders o
+                JOIN store_locations l ON l.id=o.store_id WHERE o.id=? AND o.customer_id=?""",
+                (order_id, DEMO_CUSTOMER)).fetchone()
+            if not row:
+                raise KeyError(order_id)
+            line_items = [dict(item) for item in db.execute("""
+                SELECT i.line_id,i.quantity,i.price_cents,s.id AS sku,s.variant,p.id AS product_id,
+                       p.name,p.category,p.description
+                FROM store_order_items i JOIN store_skus s ON s.id=i.sku_id
+                JOIN store_products p ON p.id=s.product_id
+                WHERE i.order_id=? ORDER BY i.line_id""", (order_id,))]
+            primary = line_items[0]
+            policy = db.execute("""SELECT * FROM store_policies WHERE category=? AND effective_on <= ?
+                ORDER BY effective_on DESC LIMIT 1""", (primary["category"], AS_OF)).fetchone()
+            inventory = [dict(item) for item in db.execute("""
+                SELECT s.variant,s.id AS sku,i.quantity,i.checked_at FROM store_skus s LEFT JOIN store_inventory i
+                ON i.sku_id=s.id AND i.store_id=? WHERE s.product_id=? ORDER BY s.id""",
+                (row["store_id"], primary["product_id"]))]
+            shipments = [dict(item) for item in db.execute("""SELECT * FROM store_shipments
+                WHERE order_id=? ORDER BY checked_at DESC,id""", (order_id,))]
+            parcels = [dict(item) for item in db.execute("""SELECT shipment_id,line_id,quantity
+                FROM store_shipment_items WHERE order_id=? ORDER BY shipment_id,line_id""", (order_id,))]
+            refunds = [dict(item) for item in db.execute("""SELECT id,amount_cents,status,updated_at
+                FROM store_refunds WHERE order_id=? ORDER BY updated_at DESC,id""", (order_id,))]
+        order = dict(row)
+        eligibility = "pending"
+        if row["entry_open"] and row["delivered_at"] and policy:
+            days = (date.fromisoformat(AS_OF) - date.fromisoformat(row["delivered_at"])).days
+            eligibility = "eligible" if 0 <= days <= policy["exchange_days"] else "outside_window"
+        shipment = shipments[0] if shipments else None
+        if row["status"] == "pickup" and shipment and shipment["location"]:
+            delivery = f"包裹已到{shipment['location']}，尚未签收。"
+        else:
+            delivery = SHIPMENT_STATE.get(row["status"], "目前没有已确认的配送进度。")
+        return dict(order, label=row["label"] or f"{primary['name']} · {order_id}",
+                    entry="open" if row["entry_open"] else "closed", delivery=delivery, preferred=None,
+                    material=policy["evidence_hint"] if policy else None,
+                    service=dict(source=SOURCE, as_of=AS_OF, eligibility=eligibility,
+                                 inventory={r["variant"]: availability(r["quantity"]) for r in inventory},
+                                 availability_records=inventory, policy=dict(policy) if policy else None),
+                    line_items=line_items, shipments=shipments, parcels=parcels, refunds=refunds)
+
+    def register_check(self, db, *, session, operation, order_id, intent, revision, material, timestamp):
+        # The caller holds the same BEGIN IMMEDIATE transaction as the confirmed chat operation.
+        owner = db.execute("SELECT customer_id FROM store_orders WHERE id=?", (order_id,)).fetchone()
+        if not owner or owner["customer_id"] != DEMO_CUSTOMER or revision < 1:
+            raise KeyError(order_id)
+        record = dict(order=order_id, revision=revision, intent=intent, material=material)
+        prior = db.execute("""SELECT q.id,r.scope_sha256 FROM store_requests q
+            JOIN store_receipts r ON r.request_id=q.id WHERE q.session_id=? AND q.operation_id=?""",
+            (session, operation)).fetchone()
+        identity = digest(record)
+        if prior:
+            if prior["scope_sha256"] != identity:
+                raise ValueError("核查事项已经变更，请重新核对后提交。")
+            return self.request_for_session(db, session, prior["id"])
+        request_id = "SR-" + uuid4().hex[:16].upper()
+        receipt_id = "RC-" + uuid4().hex[:16].upper()
+        db.execute("""INSERT INTO store_requests VALUES (?,?,?,?,?,?,?,?,'received',?,?)""",
+                   (request_id, order_id, session, operation, intent["goal"], intent.get("size"),
+                    intent.get("condition"), revision, timestamp, timestamp))
+        db.execute("INSERT INTO store_receipts VALUES (?,?,'register_review',?,?)",
+                   (receipt_id, request_id, timestamp, identity))
+        if material and material["status"] == "received":
+            source = db.execute("SELECT bytes FROM chat_materials WHERE id=? AND session=? AND object=?",
+                                (material["id"], session, order_id)).fetchone()
+            if not source:
+                raise KeyError("attachment scope")
+            db.execute("INSERT INTO store_request_evidence VALUES (?,?,?)",
+                       (request_id, material["id"], sha256(source["bytes"]).hexdigest()))
+        return self.request_for_session(db, session, request_id)
+
+    def request_for_session(self, db, session, request_id):
+        row = db.execute("""SELECT q.id AS request_id,q.order_id,q.status,q.goal,q.requested_variant,
+            q.customer_condition,q.updated_at,r.id AS receipt_id,r.issued_at
+            FROM store_requests q JOIN store_receipts r ON r.request_id=q.id
+            WHERE q.session_id=? AND q.id=?""", (session, request_id)).fetchone()
+        if row is None:
+            raise KeyError(request_id)
+        return dict(row, status_text=REQUEST_STATES[row["status"]])
+
+    def latest_request(self, db, session, order_id):
+        row = db.execute("""SELECT id FROM store_requests WHERE session_id=? AND order_id=?
+                            ORDER BY created_at DESC,id LIMIT 1""", (session, order_id)).fetchone()
+        return self.request_for_session(db, session, row["id"]) if row else None
+
+    def mark_under_review(self, db, session, request_id, timestamp):
+        db.execute("""UPDATE store_requests SET status='under_review',updated_at=?
+                      WHERE id=? AND session_id=? AND status='received'""", (timestamp, request_id, session))
+        return self.request_for_session(db, session, request_id)

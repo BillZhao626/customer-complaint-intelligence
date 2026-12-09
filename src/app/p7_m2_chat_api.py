@@ -184,6 +184,10 @@ def create(legacy, folder, web, orders, *, provider=None, allowed=(), phase="cha
     def snapshot(request: Request):
         return chat.snapshot(owned(request))
 
+    @app.get(API + "/requests/{request_id}")
+    def request_progress(request: Request, request_id: str):
+        return chat.request_progress(owned(request), request_id)
+
     @app.post(API + "/operations", status_code=202)
     def customer_command(request: Request, body: Command):
         return chat.command(owned(request), body.operation, body.revision, body.action, body.payload())
