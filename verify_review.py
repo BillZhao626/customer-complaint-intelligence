@@ -27,6 +27,12 @@ def verify():
             rows = {r['case_id']:r for r in client.get('/api/r8/quality').json()['cases']}
             assert len(rows) == 5
             assert client.get('/api/review/health').json()['replays'] == 14
+            archived = client.post('/api/b8/import', headers=headers,
+                                   json={'identity': 'P5B8_SAVED_REAL_CHAIN'})
+            assert archived.status_code == 200
+            assert archived.json()['paid_calls'] == 0
+            assert (archived.json()['imported'], archived.json()['present']) == (0, 14)
+            assert len(set(archived.json()['case_ids'])) == 14
             assert rows['R7H-012']['events']
             for case_id, code in [('R11OG-06-en','UNVERIFIED_SYNC_MUTATION'),
                                   ('R7H-015','SENSITIVE_EMAIL_INTAKE')]:

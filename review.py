@@ -14,7 +14,9 @@ def read(path):
     return json.loads(path.read_text(encoding='utf-8'))
 def create_review(database, port=8790):
     os.environ.update(OFFLINE)
+    from fastapi import HTTPException
     from fastapi.responses import HTMLResponse
+    from src.app.p5b8_api import Import
     from src.app.p5b8r5_api import create
     from src.application.r6u0_workflow import product_run
     web = ROOT / 'web-client/dist'
@@ -23,10 +25,12 @@ def create_review(database, port=8790):
     app = create(database, web, port=port, policy_overlays=read(EVIDENCE / 'store-review-policy.json'))
     archive = read(EVIDENCE / 'cohort-results.json')
     rows = []
+    archived_runs = []
     for path in sorted((EVIDENCE / 'replays').glob('*.json')):
         record = read(path)
         slot = record['slot']
         run = product_run(record)
+        archived_runs.append(run)
         stored = app.state.store.create(run, 'Saved synthetic research draft', origin='new_analysis')
         is_transfer = slot['case_id'].startswith('R11OG')
         current = app.state.store.get(stored['case_id'])
@@ -42,6 +46,7 @@ def create_review(database, port=8790):
     for path in sorted((EVIDENCE / 'portfolio').glob('*.json')):
         record = read(path)
         run = product_run(record)
+        archived_runs.append(run)
         stored = app.state.store.create(run, 'Saved synthetic research draft', origin='new_analysis')
         samples[path.stem] = stored['case_id']
         if path.stem.startswith('yoga-'):
@@ -49,6 +54,19 @@ def create_review(database, port=8790):
             assert text == record['slot']['reply'] == run.result.suggested_reply
     app.state.portfolio_cases = samples
     static = app.router.routes.pop()
+    app.router.routes = [route for route in app.router.routes
+                         if getattr(route, 'path', None) != '/api/b8/import']
+
+    @app.post('/api/b8/import')
+    def import_packaged_mail(body: Import):
+        if body.identity != 'P5B8_SAVED_REAL_CHAIN':
+            raise HTTPException(422, 'Saved evidence identity required')
+        existing = {case['case_id'] for case in app.state.store.list_cases()}
+        case_ids = [app.state.store.create(run, 'Saved synthetic research draft',
+                                         origin='new_analysis')['case_id'] for run in archived_runs]
+        imported = len(set(case_ids) - existing)
+        return dict(imported=imported, present=len(case_ids) - imported, case_ids=case_ids, paid_calls=0)
+
     @app.get('/api/review/health')
     def health():
         return dict(replays=len(rows) + len(samples), mode='saved_synthetic_replay', paid_enabled=False)
