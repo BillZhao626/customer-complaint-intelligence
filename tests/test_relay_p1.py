@@ -98,6 +98,17 @@ class RelayP1Test(unittest.TestCase):
             self.assertEqual(stop_reason(body.replace("8 December", "18 December"), [], facts,
                                          route=decision, channel="email"), "unsupported_amount_or_date")
 
+    def test_product_lookup_uses_the_literal_item_quote_if_the_hint_is_missing(self):
+        with TemporaryDirectory() as folder:
+            store = RelayStore(Path(folder) / "store.sqlite3")
+            order = store["RJT-304"]
+            checked, _ = serve(order, [need("product", "900ml的玻璃餐盒有盖子吗？")])
+            self.assertEqual((checked[0]["tool"], checked[0]["line_id"]), ("get_product", 1))
+            ambiguous, _ = serve(order, [need("product", "玻璃餐盒和浴巾套装这两款有什么说明？")])
+            unrelated, _ = serve(order, [need("product", "另一笔订单里的玻璃餐盒有盖子吗？", separate=True)])
+            self.assertEqual(ambiguous[0]["value"], "select_item")
+            self.assertEqual(unrelated[0]["value"], "separate_item")
+
     def test_new_mail_requires_staff_source_attestation_and_unique_operation_scope(self):
         with TemporaryDirectory() as tmp:
             provider = FixtureProvider()

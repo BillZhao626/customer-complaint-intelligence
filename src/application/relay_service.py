@@ -77,10 +77,10 @@ def line_for(order, need, *, require_item_match=False):
     if len(lines) == 1 and not require_item_match:
         return lines[0]
     hint = need.item.strip().casefold()
-    if len(hint) < 2:
-        return None
-
-    found = [line for line in lines if hint in line["name"].casefold() or names_line(hint, line)]
+    found = [line for line in lines if hint in line["name"].casefold() or names_line(hint, line)] if len(hint) >= 2 else []
+    if len(found) != 1 and need.kind in LINE_SCOPED:
+        # The need's source quote stays literal when the model's shortened item label does not.
+        found = [line for line in lines if names_line(need.quote, line)]
     return found[0] if len(found) == 1 else None
 
 
