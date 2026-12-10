@@ -9,7 +9,7 @@ type Intent = {goal: string; size: string; condition: string; edited?: boolean; 
 type Order = {id: string; label: string};
 type State = {revision: number; object: string | null; orders: Order[]; busy: boolean;
   route: string | null; intent: Intent | null; material: {status: string} | null; status: string | null; live: boolean};
-type Fact = {key: string; text: string; value: string; source: string; as_of: string; order: string; in_reply?: boolean};
+type Fact = {key: string; text: string; value: string; source: string; as_of: string | null; order: string | null; in_reply?: boolean};
 type BusinessRequest = {
   request_id: string; order_id: string; status_text: string; receipt_id: string;
 };
@@ -43,6 +43,7 @@ function Wordmark() {
 
 const factLabels: Record<string,string> = {
   inventory: '库存', delivery: '配送', refund: '退款', product: '商品资料', order: '订单', policy: '售后政策', eligibility: '售后资格',
+  billing: '账单核对范围',
 };
 
 function RequestReceipt({initial}: {initial: BusinessRequest}) {
@@ -260,7 +261,7 @@ export function CustomerChat() {
               key={event.seq} initial={event.business}/>;
             if (event.kind === 'service_fact' && event.fact?.in_reply) return <details className="m2-fact" key={event.seq}
               data-fact={event.fact.key} data-seq={event.seq}>
-              <summary>{(factLabels[event.fact.key]??'业务记录')+'依据'}</summary>
+              <summary>{event.fact.key === 'billing' ? factLabels.billing : (factLabels[event.fact.key]??'业务记录')+'依据'}</summary>
               <p>{event.fact.text}</p><small>{[event.fact.order,event.fact.source,event.fact.as_of].filter(Boolean).join(' · ')}</small>
             </details>;
             if (event.kind === 'service_fact' && event.fact) return <article className="m2-fact" key={event.seq}

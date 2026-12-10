@@ -1,5 +1,7 @@
 # Relay P1 研发候选
 
+[P1.1 服务决策与回复质量结果](#p11-服务决策与回复质量)
+
 Relay P1 基于 d14ee5c，保留 v1.0.0 的收件箱、Copilot、情绪分析、审核版本、分类与回复评测和管理洞察。正式邮件默认 v29，本分支用于本机研发。作品集 19 个原画面在浏览器逐项复验。出版结论仍沿用 HOLD_FULL_RELEASE。
 
 ## 运行与回退
@@ -117,3 +119,22 @@ LLM 负责解释自然语言及成稿，应用固定工具和事务。模型即�
 [零售岗位](https://jobs.ashbyhq.com/Sierra/c729c633-0376-436e-8f2b-1501088b85b0) · [新人岗位](https://jobs.ashbyhq.com/Sierra/149f368c-52d5-408f-ba26-ad888f318a00) · [Agent Platform](https://jobs.ashbyhq.com/decagon/75f544ae-7838-4ffa-9e6b-33d7e2b6ea2b) · [身份与授权](https://openai.com/careers/applied-ai-engineer-sign-in-with-chatgpt-san-francisco/) · [Agent 系统](https://openai.com/careers/ai-systems-engineer-codex-agents-san-francisco/)
 
 三条公开面试材料中，一条是 Sierra 官方流程，两条是 2025 候选人自述，分别涉及 Agent 工程与 APX。官方说明评估设计、构建与复盘。自述报告了客服 Agent 工具调用、评估，以及实现与解释。用本页三个实际故障、代码和实测状态做演示素材，与岗位要求分别核对。 [官方面试过程](https://sierra.ai/blog/the-ai-native-interview) · [Agent Engineer 自述](https://www.aced.io/experiences/sierra-ai-machine-learning-engineer-interview-8549fc) · [APX 自述](https://www.aced.io/experiences/sierra-ai-interview-67fe22)
+
+## P1.1 服务决策与回复质量
+
+**PARTIAL**。冻结候选 `d128d5e` 在 9 个新来源父案中的首答正文可用率为 **7/9（77.8%）**，首轮产品可用率为 **7/9**。基线 `2999b5e` 分别为 **5/9** 和 **5/9**，等事实强直答的正文为 **6/9**。候选严重正文错误为 0，另两臂各 1。结论来自开发审读和实际产品状态。9 个父案中有一个双轮案，三臂同模型，强直答共享候选的事实和权限。此前的 7/10 和 5/9 保留原判读。
+
+| 首轮观测 | 2999b5e | P1.1 | 等事实强直答 |
+|---|---:|---:|---:|
+| 表达自然且有针对性 | 3/9 | 6/9 | 7/9 |
+| 提供了实际帮助 | 6/9 | 8/9 | 7/9 |
+| 可避免的额外动作 | 3 | 1 | 2 |
+| 审核误拦／漏放 | 1／2 | 0／0 | — |
+
+把账单条目与商家运费和退款分开核对。邮件成稿依实际渠道给答复、必要澄清或可用控件。金额、日期与业务记录保留原始证据。揭晓后的修订处理了商品名原文绑定、取消状态与承运记录独立、无订单时的账单核对范围，以及英文日期的订单和扫描类型校验。定向浏览器实测通过客户确认、客服审核与回传、管理证据和一条业务回执的核对。两轮用户改变诉求的库存变体仍有未解决的错误。
+
+本次确认包含 7 个来自 EComStage 的真实对话改编和 2 个来自 ABCD 的角色扮演改编，其中 5 个采用邮件形式。获准发送给模型的原生客户邮件为 0。已阅读原生商务来信和企业回复的语篇研究，其公开论文用于写法研究。 [真实企业回复语篇研究](https://biblio.ugent.be/publication/8721469) · [英西企业邮件与实例](https://journals.sagepub.com/doi/pdf/10.1177/23294884231201142) · [真实商务来信研究](https://so04.tci-thaijo.org/index.php/NJLC/article/view/280595)
+
+导师研究的比较对象包括区分数据库结果与客户沟通的 τ-Bench 系列，以及按订单状态开放操作的成熟客服系统。现有证据支持继续检验「正确的工具结果需要与当前事项及可执行动作绑定」。候选相对强直答只多 1 个可用正文，直答在表达维度多 1 个通过。显式情绪对照仍为历史两臂各 3/6。 [τ²-Bench 原论文](https://arxiv.org/abs/2506.07982) · [τ³-Bench 更新](https://sierra.ai/uk/blog/bench-advancing-agent-benchmarking-to-knowledge-and-voice) · [Gorgias 订单能力](https://docs.gorgias.com/en-US/how-ai-agent-uses-your-shopify-data-9404216)
+
+P1.1 独立账本封存于 **119/120**，包括 1 项余额核验，终态未知 0 项。两批累计 359 项，旧账本继续保留未知终态。完整私有原稿、逐案判读、回执与截图见本机交付索引。正式默认 v29，发布状态 HOLD_FULL_RELEASE。

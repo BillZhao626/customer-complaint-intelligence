@@ -10,7 +10,7 @@ from src.application import p7_m2_service_facts as facts
 ServiceKind = Literal[
     "delivery", "return_tracking", "return_postage", "missing", "return", "exchange",
     "refund_status", "refund_options", "refund_only", "statement_entry",
-    "inventory", "product", "order", "complaint", "human",
+    "inventory", "product", "order", "order_status", "complaint", "human",
 ]
 REVIEW_NAMES = {
     "return_postage": "核查退货运费",
@@ -40,6 +40,7 @@ ITEM_TERMS = {
 LINE_SCOPED = frozenset(("return", "exchange", "refund_only", "inventory", "product"))
 RETURN_SCOPED = frozenset(("return", "return_tracking", "return_postage", "refund_status"))
 RETURN_REFERENCE = re.compile(r"(?<![A-Za-z0-9-])RA-[A-Z0-9]+(?![A-Za-z0-9-])", re.I | re.ASCII)
+ORDER_REFERENCE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2,5}-[0-9]{3,4}(?![A-Za-z0-9])", re.I | re.ASCII)
 EXCLUDED_RETURN = re.compile(
     r"(?:\b(?:ignore|skip|do not check|don['’]t check)\s+(?:return\s+)?|(?:别|不用|不必|不要)(?:再)?(?:查|核查|核对|处理)\s*)"
     r"(RA-[A-Z0-9]+)(?![A-Z0-9-])", re.I,
@@ -120,15 +121,21 @@ def delivery(order):
                           " ".join(f"Parcel {i}: {v[1]}" for i, v in enumerate(status_rows, 1)),
                           record_ids=[scan["id"] for scan in scans], reverse_scan="unverified",
                           unverified=["reverse_receipt", "arrival_date", "shipping_notification"])
-    if order["status"] == "cancelled":
-        return with_scope(order, "delivery", "cancelled",
-                          "订单状态为已取消。取消记录无法核实是否实际扣款。",
-                          "The order shows as cancelled. That record doesn't confirm whether a payment went through.",
-                          record_ids=[], unverified=["payment_capture", "arrival_date", "shipping_notification"])
-    en = {"processing": "The order is being prepared and has not shipped."}
-    return with_scope(order, "delivery", order["status"], order["delivery"],
-                      en.get(order["status"], "There is no verified outbound scan."), record_ids=[],
-                      unverified=["arrival_date", "shipping_notification"])
+    return order_status(order)
+
+
+def order_status(order):
+    state = order["status"]
+    zh, en = {
+        "cancelled": ("订单状态为已取消。取消记录无法核实是否实际扣款。",
+                      "The order shows as cancelled. That record doesn't confirm whether a payment went through."),
+        "processing": ("订单状态为备货中。", "The order is being prepared."),
+        "shipped": ("订单状态为已发货。", "The order shows as dispatched."),
+        "delivered": ("订单状态为已送达。", "The order is marked delivered."),
+        "pickup": ("订单状态为待取件。", "The order shows as awaiting collection."),
+    }.get(state, ("订单状态未确认。", "I couldn't confirm the order status."))
+    return with_scope(order, "order", state, zh, en, tool="get_order_status",
+                      record_ids=[order["id"]], unverified=["payment_capture", "arrival_date", "shipping_notification"])
 
 
 def order_contents(order, *, packing=False, line=None):
@@ -348,9 +355,21 @@ def select_return_fact(order, line):
         "Which return reference should I check?", line=line)
 
 
+def statement_scope(order):
+    return dict(key="billing", value="statement_entry_unverified",
+                text="订单及售后记录无法核实客户看到的账单条目或实际扣款。",
+                text_en="The order and return records can't identify the entry on your statement or confirm a debit.",
+                source="Relay Store 可查询范围", as_of=None, line_id=None,
+                order=order["label"] if order else None, order_id=order["id"] if order else None,
+                tool="payment_record_scope", record_ids=[], in_reply=True,
+                unverified=["statement_entry", "bank_debit", "payment_capture"])
+
+
 def tools_for(order, kind, line, variants, *, material=None, return_record=None):
     if kind == "delivery":
         return [delivery(order)]
+    if kind == "order_status":
+        return [order_status(order)]
     if kind == "return_tracking":
         reverse = return_tracking(order, line, return_record)
         return [reverse, delivery(order)] if not return_record and any(
@@ -361,21 +380,17 @@ def tools_for(order, kind, line, variants, *, material=None, return_record=None)
             return [return_authorization(order, line, return_record), charge]
         return [charge]
     if kind == "statement_entry":
-        return [with_scope(order, "refund", "statement_entry_unverified",
-                           "订单及售后记录无法核实客户看到的账单条目或实际扣款。",
-                           "The order and return records can't identify the entry on your statement or confirm a debit.",
-                           tool="payment_record_scope", record_ids=[], as_of=None,
-                           unverified=["statement_entry", "bank_debit", "payment_capture"])]
+        return [statement_scope(order)]
     if kind in ("refund_status", "refund_options"):
         checked = [refund(order, line=line, return_record=return_record)]
         if kind == "refund_options" and order["status"] == "cancelled":
-            checked.insert(0, delivery(order))
+            checked.insert(0, order_status(order))
         return checked
     if kind == "missing":
         return [order_contents(order, packing=True, line=line)]
     if kind == "order":
         contents = order_contents(order)
-        return [delivery(order), contents] if order["status"] == "cancelled" else [contents]
+        return [order_status(order), contents] if order["status"] == "cancelled" else [contents]
     if kind == "product":
         return [product(order, line)]
     if kind == "inventory":
@@ -413,8 +428,13 @@ def serve(order, needs, *, material=None, unavailable=False, human_requested=Fal
                 and not (edited.get("return_id") and any(n.kind in RETURN_SCOPED for n in active))):
             route["intent"] = edited
     if not order:
-        if route["route"] != "human" and any(n.kind not in ("human", "complaint") for n in active):
-            route["route"] = "bind"
+        if any(n.kind == "statement_entry" for n in active):
+            findings.append(statement_scope(None))
+        if route["route"] != "human":
+            if any(n.kind not in ("human", "complaint", "statement_entry") for n in active):
+                route["route"] = "bind"
+            elif findings:
+                route["route"] = "direct"
         return findings, route
 
     for need in active:

@@ -36,13 +36,16 @@ def relay_read_sources(trace):
     labels = {
         "return_shipment_status": "退件物流", "get_return_authorization": "寄回方式",
         "get_return_postage": "退货运费", "refund_status": "退款进度",
+        "payment_record_scope": "账单核对范围", "get_order_status": "订单状态",
     }
     order = trace.get("bound_order")
     return [
         dict(id=f"relay-read-{i}", label=labels.get(fact.get("tool"), "订单核查"), body=fact["text"],
-             provenance=" · ".join(filter(None, ("Relay Store SQLite", order, fact.get("as_of")))))
+             provenance=" · ".join(filter(None, (
+                 "Relay Store 可查询范围" if fact.get("tool") == "payment_record_scope" else "Relay Store SQLite",
+                 order, fact.get("as_of")))))
         for i, fact in enumerate(trace.get("service_facts", []))
-        if order and fact.get("order_id") == order
+        if fact.get("order_id") == order and (order or fact.get("tool") == "payment_record_scope")
     ]
 
 

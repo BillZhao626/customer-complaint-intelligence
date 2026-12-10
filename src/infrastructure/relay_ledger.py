@@ -34,7 +34,7 @@ class BudgetStopped(PermissionError):
 
 class RelayLedger:
     def __init__(self, path, env_path, *, request_cap=None):
-        if request_cap is not None and not 1 <= request_cap <= REQUEST_CAP:
+        if request_cap is not None and (type(request_cap) is not int or not 1 <= request_cap <= REQUEST_CAP):
             raise ValueError(f"Request cap must be between 1 and {REQUEST_CAP}")
         config = dotenv_values(env_path, interpolate=False) if env_path else {}
         self.key = config.get("LLM_API_KEY")

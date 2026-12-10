@@ -185,7 +185,7 @@ def quality_with_verified_dates(inherited, run, data, reply, accepted):
             if state not in dates[quote]:
                 continue
             orders = return_orders.get((quote, state), ())
-            cited_orders = {value.upper() for value in ORDER_REFERENCE.findall(reply)
+            cited_orders = {value.upper() for value in relay_service.ORDER_REFERENCE.findall(reply)
                             if not relay_service.RETURN_REFERENCE.fullmatch(value)}
             if cited_orders - set(orders):
                 continue
@@ -210,9 +210,6 @@ def quality_with_verified_dates(inherited, run, data, reply, accepted):
     return dict(result, findings=remaining, status=status,
                 verified_record_dates=[item["quote"] for item in excluded if item["code"]=="unverified_contact_channel"],
                 screened_notice_uncertainty=uncertain_notification)
-
-
-ORDER_REFERENCE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2,5}-[0-9]{3,4}(?![A-Za-z0-9])", re.I | re.ASCII)
 
 
 class RelayPilotMail:
@@ -241,7 +238,7 @@ class RelayPilotMail:
             raise PermissionError("Sandbox mail requires short, de-identified fixture input")
 
     def resolve(self, subject, body, selected=None):
-        references = {value.upper() for value in ORDER_REFERENCE.findall(subject+"\n"+body)
+        references = {value.upper() for value in relay_service.ORDER_REFERENCE.findall(subject+"\n"+body)
                       if not relay_service.RETURN_REFERENCE.fullmatch(value)}
         if selected is not None and selected not in self.orders:
             raise PermissionError("Order selection is outside this mailbox")

@@ -10,7 +10,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from src.application.product_quality import dangerous_instruction, visible
-from src.application.relay_service import Need, REVIEW_EN, english_name
+from src.application.relay_service import Need, ORDER_REFERENCE, RETURN_REFERENCE, REVIEW_EN, english_name
 
 BUILD = "relay-p11-service-01"
 Polarity = Literal["positive", "negative", "neutral", "mixed", "unknown"]
@@ -97,7 +97,7 @@ variant for an elliptical follow-up about the same query. A customer can change 
 declined. "I want to return, not exchange" activates return only. If they want stock before deciding whether to exchange,
 check inventory only unless they separately ask about exchange eligibility. A service issue motivating a return still gets a
 management issue; it is a separate complaint need only when the customer wants it reviewed separately.
-delivery = order status (placed, cancelled, processing) or outbound carrier status.
+order_status = whether the order was placed, is being prepared, or was cancelled. delivery = outbound carrier status.
 return_tracking = whether a parcel reached us on the way back.
 return_postage = how much sending it back costs or who pays. "If I send it back, do I pay postage?" asks about postage,
 not return eligibility. statement_entry = a line the customer sees on a card or bank statement or an actual payment debit.
@@ -123,8 +123,8 @@ question that makes the check possible. Address the latest request, including ch
 Use a brief greeting in email and a direct first line in chat. Use ordinary words and the customer's own term for the item.
 Acknowledge a specific concern when useful. Avoid restating the question, the order number or the same limitation.
 Include the record date if it answers the question or distinguishes the last known scan from the current state.
-Keep its format as given in the store fact. For a warehouse check, state the carrier result and whether warehouse
-receipt is confirmed. No headings or markdown.
+Keep its format as given in the store fact. For a warehouse check, state whether receipt is confirmed. Include
+a carrier result when a relevant carrier record is available. No headings or markdown.
 
 Use store facts as scoped: the order, item, record type and time belong together. A tracking scan is not warehouse receipt
 or current possession. A refund or postage entry is not a card transaction. An order status cannot establish a shipping
@@ -268,6 +268,46 @@ def customer_fact(fact, locale):
         checked = date.fromisoformat(stamp)
         return text.replace(stamp, f"{checked.day} {month_name[checked.month]} {checked.year}")
     return text
+
+
+def customer_date_labels(text):
+    return {label.casefold() for match in CUSTOMER_DATE.finditer(text) for label in (match.group(), match.group(1))}
+
+
+def out_of_scope_return_date(reply, facts):
+    event_words = {
+        "carrier_delivered": (("carrier", "tracking"), ("delivered", "delivery scan")),
+        "carrier_accepted": (("carrier", "tracking"), ("accepted", "collected", "picked up")),
+        "warehouse_received": (("warehouse",), ("received", "intake", "checked in")),
+    }
+    dated = {}
+    for fact in facts:
+        if fact.get("tool") == "return_shipment_status" and fact["value"] in event_words:
+            for label in customer_date_labels(customer_fact(fact, "en")):
+                dated.setdefault(label, []).append(fact)
+    if not dated:
+        return False
+
+    orders = {m.upper() for m in ORDER_REFERENCE.findall(reply) if not RETURN_REFERENCE.fullmatch(m)}
+    references = {m.upper() for m in RETURN_REFERENCE.findall(reply)}
+    refund_dates = {label for fact in facts if fact["key"] == "refund"
+                    for label in customer_date_labels(customer_fact(fact, "en"))}
+    for clause in re.split(r"[.!?;\n]|\bbut\b", reply.casefold()):
+        for match in CUSTOMER_DATE.finditer(clause):
+            matching = dated.get(match.group(), ())
+            if not matching:
+                continue
+            if orders - {f.get("order_id") for f in matching} or references - {f.get("return_id") for f in matching}:
+                return True
+            mentions_scan = any(actor in clause for actor in ("carrier", "warehouse", "tracking"))
+            if "refund" in clause and not mentions_scan and match.group() in refund_dates:
+                continue
+            if not any(any(actor in clause for actor in event_words[f["value"]][0]) and
+                       any(event in clause for event in event_words[f["value"]][1]) and
+                       ("warehouse" not in clause or f["value"] == "warehouse_received")
+                       for f in matching):
+                return True
+    return False
 
 
 def compose(provider, identity, turns, facts, phase, *, route, locale, channel,
@@ -417,9 +457,9 @@ def stop_reason(reply, turns, facts, *, route=None, channel="chat"):
                 return "unsupported_availability"
     supplied = "\n".join(turns + [f["text"] for f in facts])
     supplied_customer_dates = "\n".join([supplied, *(customer_fact(f, "en") for f in facts)])
-    verified_dates = {text.casefold() for match in CUSTOMER_DATE.finditer(supplied_customer_dates)
-                      for text in (match.group(), match.group(1))}
-    if any(match.group().casefold() not in verified_dates for match in CUSTOMER_DATE.finditer(reply)):
+    if not customer_date_labels(reply).issubset(customer_date_labels(supplied_customer_dates)):
+        return "unsupported_amount_or_date"
+    if out_of_scope_return_date(reply, facts):
         return "unsupported_amount_or_date"
     if not set(DATE.findall(reply)).issubset(DATE.findall(supplied)) or not amounts(reply).issubset(amounts(supplied)):
         return "unsupported_amount_or_date"

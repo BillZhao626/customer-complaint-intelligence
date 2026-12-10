@@ -53,6 +53,8 @@ class RelayP1Test(unittest.TestCase):
             env = root / "pilot.env"
             env.write_text("LLM_ENABLE_API=true\nLLM_API_KEY=fixture\n", encoding="utf-8")
             path = root / "ledger.sqlite3"
+            with self.assertRaises(ValueError):
+                RelayLedger(path, env, request_cap=2.5)
             ledger = RelayLedger(path, env, request_cap=2)
             try:
                 ledger.begin("one", {}, "fixture", "test", 0)
@@ -79,11 +81,17 @@ class RelayP1Test(unittest.TestCase):
                 need("refund_status", "浴巾退款到哪一步了？", item="浴巾"),
             ])
             by_tool = {fact["tool"]: fact for fact in facts}
+            self.assertEqual(by_tool["payment_record_scope"]["key"], "billing")
             self.assertEqual(by_tool["payment_record_scope"]["record_ids"], [])
             self.assertIn("bank_debit", by_tool["payment_record_scope"]["unverified"])
             self.assertEqual(by_tool["get_return_postage"]["postage_cents"], [950])
             self.assertEqual(by_tool["refund_status"]["refund_cents"], [6200])
             self.assertEqual(decision["route"], "direct")
+            unbound, route = serve(None, [need("statement_entry", "What is this line on my card statement?")])
+            self.assertEqual((unbound[0]["key"], unbound[0]["order_id"], route["route"]), ("billing", None, "direct"))
+            _, route = serve(None, [need("statement_entry", "What is this charge?"),
+                                    need("refund_status", "Has my refund been issued?")])
+            self.assertEqual(route["route"], "bind")
 
     def test_customer_date_uses_the_bound_scan_without_accepting_another_date(self):
         with TemporaryDirectory() as folder:
@@ -97,6 +105,18 @@ class RelayP1Test(unittest.TestCase):
             self.assertIsNone(stop_reason(body, [], facts, route=decision, channel="email"))
             self.assertEqual(stop_reason(body.replace("8 December", "18 December"), [], facts,
                                          route=decision, channel="email"), "unsupported_amount_or_date")
+            self.assertEqual(stop_reason(body.replace("the return", "the return for order RTN-322", 1), [],
+                                         facts, route=decision, channel="email"), "unsupported_amount_or_date")
+            wrong_event = "The warehouse received the return on 8 December 2026."
+            self.assertIsNotNone(stop_reason(wrong_event, [], facts, route=decision, channel="email"))
+
+    def test_cancelled_order_status_does_not_reuse_a_historical_shipment(self):
+        with TemporaryDirectory() as folder:
+            store = RelayStore(Path(folder) / "store.sqlite3")
+            order = {**store["RJT-314"], "shipments": store["RJT-305"]["shipments"]}
+            facts, _ = serve(order, [need("order_status", "Did the order go through?")])
+            self.assertEqual([(f["key"], f["tool"], f["value"]) for f in facts],
+                             [("order", "get_order_status", "cancelled")])
 
     def test_product_lookup_uses_the_literal_item_quote_if_the_hint_is_missing(self):
         with TemporaryDirectory() as folder:
