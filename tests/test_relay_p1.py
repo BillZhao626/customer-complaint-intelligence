@@ -144,6 +144,13 @@ class RelayP1Test(unittest.TestCase):
     def test_block_unverified_fulfillment_claims(self):
         for reply in ("第二双鞋已重新发货。", "退款现已到账。"):
             self.assertEqual(stop_reason(reply, ["现在有什么进展？"], []), "unsupported_claim")
+        self.assertEqual(stop_reason("You'll get that email with the tracking details.", ["Has it shipped?"], []),
+                         "unsupported_notification")
+        self.assertEqual(stop_reason("Once it ships, you'll get the shipping notice.", ["Has it shipped?"], []),
+                         "unsupported_notification")
+        closed = dict(key="eligibility", value="closed", text="仍待核查")
+        self.assertEqual(stop_reason("可以退，不用拍照。", ["我要退货。"], [closed]), "unsupported_eligibility")
+        self.assertIsNone(stop_reason("可以登记退货核查。", ["我要退货。"], [closed]))
 
     def test_order_quantity_is_independent_of_packing_and_carrier_scan(self):
         with TemporaryDirectory() as tmp:

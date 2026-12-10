@@ -4,7 +4,7 @@ Relay P1 基于 d14ee5c，保留 v1.0.0 的收件箱、Copilot、情绪分析、
 
 ## 运行与回退
 
-根目录执行 `python -m pip install -r requirements.lock.txt`，在 `web-client` 执行 `npm ci` 和 `npm run build`。返回根目录运行：
+根目录执行 `python -m pip install -r requirements.lock.txt`，在 `web-client` 执行 `npm ci` 和 `npm run build`。回到根目录用下方命令启动。
 
 ```powershell
 python -B relay.py --port 8812 --state .local/p4/relay-p1-preview
