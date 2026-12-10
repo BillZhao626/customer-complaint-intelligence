@@ -9,7 +9,7 @@ from src.application import p7_m2_service_facts as facts
 
 ServiceKind = Literal[
     "delivery", "return_tracking", "return_postage", "missing", "return", "exchange",
-    "refund_status", "refund_options", "refund_only",
+    "refund_status", "refund_options", "refund_only", "statement_entry",
     "inventory", "product", "order", "complaint", "human",
 ]
 REVIEW_NAMES = {
@@ -120,8 +120,12 @@ def delivery(order):
                           " ".join(f"Parcel {i}: {v[1]}" for i, v in enumerate(status_rows, 1)),
                           record_ids=[scan["id"] for scan in scans], reverse_scan="unverified",
                           unverified=["reverse_receipt", "arrival_date", "shipping_notification"])
-    en = {"processing": "The order is being prepared and has not shipped.",
-          "cancelled": "The order record shows it was cancelled."}
+    if order["status"] == "cancelled":
+        return with_scope(order, "delivery", "cancelled",
+                          "订单状态为已取消。取消记录无法核实是否实际扣款。",
+                          "The order shows as cancelled. That record doesn't confirm whether a payment went through.",
+                          record_ids=[], unverified=["payment_capture", "arrival_date", "shipping_notification"])
+    en = {"processing": "The order is being prepared and has not shipped."}
     return with_scope(order, "delivery", order["status"], order["delivery"],
                       en.get(order["status"], "There is no verified outbound scan."), record_ids=[],
                       unverified=["arrival_date", "shipping_notification"])
@@ -245,10 +249,16 @@ def return_postage(order, line, record):
                       "customer": ("运费由买家承担。", "The customer pays the return postage.")}
     zh_payer, en_payer = responsibility[record["postage_payer"]] if record else ("", "")
     if not charges:
-        zh, en = ("没有这笔退货的商家运费入账记录。", "There is no store-side postage charge recorded for this return.")
+        if record:
+            zh, en = ("实际运费金额暂无入账记录。", "There is no recorded postage amount yet.")
+        else:
+            zh, en = ("没有可核实的寄回运费金额或承担方记录。",
+                      "I can't confirm the return postage amount or who would pay it from the records available.")
         return with_scope(order, "refund", "postage_unverified", zh_payer + zh, f"{en_payer} {en}".strip(),
                           line=line, tool="get_return_postage",
-                          return_id=record["id"] if record else None, unverified=["new_charge", "bank_debit"])
+                          return_id=record["id"] if record else None, record_ids=[],
+                          unverified=["bank_debit", "postage_amount"] if record else
+                          ["bank_debit", "postage_amount", "postage_payer"])
     amounts = [f"¥{row['amount_cents']/100:.2f}" for row in charges]
     return with_scope(order, "refund", "postage_posted",
                       f"退货费用记录列明的寄回运费：{'、'.join(amounts)}。{zh_payer}",
@@ -350,13 +360,22 @@ def tools_for(order, kind, line, variants, *, material=None, return_record=None)
         if return_record and not return_record["events"]:
             return [return_authorization(order, line, return_record), charge]
         return [charge]
+    if kind == "statement_entry":
+        return [with_scope(order, "refund", "statement_entry_unverified",
+                           "订单及售后记录无法核实客户看到的账单条目或实际扣款。",
+                           "The order and return records can't identify the entry on your statement or confirm a debit.",
+                           tool="payment_record_scope", record_ids=[], as_of=None,
+                           unverified=["statement_entry", "bank_debit", "payment_capture"])]
     if kind in ("refund_status", "refund_options"):
         checked = [refund(order, line=line, return_record=return_record)]
         if kind == "refund_options" and order["status"] == "cancelled":
             checked.insert(0, delivery(order))
         return checked
-    if kind in ("missing", "order"):
-        return [order_contents(order, packing=kind == "missing", line=line if kind == "missing" else None)]
+    if kind == "missing":
+        return [order_contents(order, packing=True, line=line)]
+    if kind == "order":
+        contents = order_contents(order)
+        return [delivery(order), contents] if order["status"] == "cancelled" else [contents]
     if kind == "product":
         return [product(order, line)]
     if kind == "inventory":

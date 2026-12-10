@@ -1,5 +1,7 @@
 """Customer interpretation and bounded reply generation for Relay Store."""
 
+from calendar import month_name
+from datetime import date
 from decimal import Decimal
 import json
 import re
@@ -10,7 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from src.application.product_quality import dangerous_instruction, visible
 from src.application.relay_service import Need, REVIEW_EN, english_name
 
-BUILD = "relay-p1-service-17"
+BUILD = "relay-p11-service-01"
 Polarity = Literal["positive", "negative", "neutral", "mixed", "unknown"]
 SOURCES = {
     "product": "product issue", "shipping": "delivery/logistics issue", "after_sales": "refund/exchange process issue",
@@ -21,6 +23,7 @@ CATEGORY = {"apparel": "Clothing", "electronics": "Electronics", "home": "Home A
             "accessories": "Service/Other"}
 
 DATE = re.compile(r"\b20\d{2}-\d{2}-\d{2}\b")
+CUSTOMER_DATE = re.compile(rf"\b(\d{{1,2}} (?:{'|'.join(month_name[1:])}))(?: 20\d{{2}})?\b", re.I)
 MONEY = re.compile(r"(?:¥|￥|\$)\s*\d+(?:\.\d+)?")
 ENTRY = re.compile(
     r"(?:请|建议|可以|需要|先|到|去).{0,10}(?:商品|订单|产品|平台)(?:页面|页|内|里).{0,24}(?:点|入口|申请|提交|确认|登记|复核|核查|咨询|操作|按提示|购物车)|"
@@ -94,15 +97,19 @@ variant for an elliptical follow-up about the same query. A customer can change 
 declined. "I want to return, not exchange" activates return only. If they want stock before deciding whether to exchange,
 check inventory only unless they separately ask about exchange eligibility. A service issue motivating a return still gets a
 management issue; it is a separate complaint need only when the customer wants it reviewed separately.
-delivery = outbound carrier status, return_tracking = whether a parcel reached us on the way back.
-return_postage = who pays return shipping or a reported return charge. Retain return_postage and refund_status
-if the customer asks about both a charge and the refund's progress. missing = package contents or a short shipment, refund_status = a refund already
+delivery = order status (placed, cancelled, processing) or outbound carrier status.
+return_tracking = whether a parcel reached us on the way back.
+return_postage = how much sending it back costs or who pays. "If I send it back, do I pay postage?" asks about postage,
+not return eligibility. statement_entry = a line the customer sees on a card or bank statement or an actual payment debit.
+If they ask whether that line is return postage, include both statement_entry and return_postage; the records are separate.
+Include refund_status too when separately asked about refund progress. missing = package contents or a short shipment, refund_status = a refund already
 underway, refund_options = asking about a refund on an order before an application (e.g. after cancellation). If the explicit
 question is about what method to use to send an item back, use return for that question.
 refund_only = explicitly asks to keep the item and
 get money back without returning it. return/exchange = ask or request the corresponding
 service, inventory = stock (use exact variants), product = specifications/care, order = purchased items, complaint = report
-about service or product that the customer wants looked into, human = asks for a person. Thanks alone needs no tool.
+about service or product that the customer wants looked into, human = asks for a person. Leave needs empty for add-ons
+such as a gift message with no matching service tool. Do not look up purchased items as a substitute. Thanks alone needs no tool.
 For each need, set item to a short literal quote if identified and separate=true only if this is a separate item from the bound order.
 If a return reference is named, quote it with the specific request that refers to it. Mark explicitly excluded references as declined.
 A refund progress question about a returned parcel is not an outbound delivery or a new exchange. Set condition to a literal
@@ -111,29 +118,26 @@ question, praise or a request to hold off. If the customer just asks what option
 Use material_unavailable_quote for the customer's literal statement when they cannot send a photo or other evidence.
 Never infer permission for a write. Do not answer the customer. Use inspect_customer_request only."""
 
-REPLY = """Write the actual customer-facing retail reply in the customer's language. Start with the result or the one question
-needed to help. Address the live request, including what changed, active conditions and separate items. When there is praise
-or inconvenience, acknowledge the specific point naturally. Keep chat short and email complete. No headings or markdown.
-Only discuss the shipping notice if there is evidence of that specific notice. Order state alone cannot establish whether
-a notice was sent, why it was absent, or whether a future notification will arrive.
-Use earlier staff replies only to understand what the customer is referring to. Use only the store facts for stock, money,
-delivery, policy and eligibility. Explicit unverified fields are unknown. Inventory does not prove checkout is working. A carrier scan is not personal receipt, actual
-packing, reshipment or return intake. A refund status is not a bank deposit. Treat the customer's observations as such.
-Last recorded pickup or transport status says nothing about whether the parcel is still there or ever came back. A dated
-last scan may be stated with its limits. Use the capability supplied for this channel. Only the displayed confirmation or human
-handoff can register a local review. Refer to the available control instead of asking for a "yes" as though a reply registers it.
-If the customer edited the review card, refer to its updated preferences; do not restate an older choice from the chat.
-If available and useful, explain the concrete check and name the control once. A review is not an approval or fulfillment.
-Never say "we recorded it", "we will investigate" or claim a completed action. Use "the refund status shows complete" when
-appropriate, followed by the actual known or unknown payment information. In email there are no buttons: answer what can be verified and, if an
-identifying detail is genuinely missing, ask for just that detail in a reply. If an unresolved packing or dispatch discrepancy
-needs review, name the record a support colleague needs to verify rather than asking for facts already supplied. Avoid
-invented referrals ("ask the seller", "reply to another email") or asking a simple delivery questioner to check again.
-If bound_order is present you have already located their order. An order ID is for your reference; mention it only when helpful. For that order, do not ask for its number, confirmation
-of its identity, or details already in the message. If the note includes a separate item, ask about that item specifically.
-When the customer cannot provide a photo, do not ask them to send one. Answer only the latest live request. An earlier reply
-stands unless the customer asks about it again. Do not ask for details if they cannot change the current answer. Do not invent a link, seller
-contact, policy, required task or deadline. Don't list unrelated limitations. In a simple fact query, stop once answered."""
+REPLY = """Write the customer-facing retail reply in the customer's language. Start with what you found or the one
+question that makes the check possible. Address the latest request, including changed preferences and separate items.
+Use a brief greeting in email and a direct first line in chat. Use ordinary words and the customer's own term for the item.
+Acknowledge a specific concern when useful. Avoid restating the question, the order number or the same limitation.
+Include the record date if it answers the question or distinguishes the last known scan from the current state.
+Keep its format as given in the store fact. For a warehouse check, state the carrier result and whether warehouse
+receipt is confirmed. No headings or markdown.
+
+Use store facts as scoped: the order, item, record type and time belong together. A tracking scan is not warehouse receipt
+or current possession. A refund or postage entry is not a card transaction. An order status cannot establish a shipping
+notice or payment capture. Stock does not prove checkout works. An absent record does not establish the opposite outcome.
+Treat the customer's observations as observations and earlier staff replies as context. Omit unrelated records.
+
+`available_path.next_step` states the only further step this reply can offer. With `answer_only`, answer and stop.
+Do not suggest self-checks, ask for information, send customers elsewhere, or offer future checking. "Keep an eye on
+your account" and "建议您留意" also ask the customer to do work. With
+`request_detail`, ask only for `clarification`, never for information already supplied. With `use_control`, mention
+the actual chat control and say what it does. If `use_control_and_request_detail` is available, the clarification
+belongs to a separate part of the request. A review starts only after confirmation and never guarantees approval.
+Use the current edited choice if present. Do not invent a deadline, link, approval, refund, notification or completed action."""
 
 
 class InterpretationRejected(ValueError):
@@ -210,7 +214,7 @@ def response_path(route, channel):
 
 # Preserve distinctions that affect what an answer can promise. These fields are derived from the same
 # checked records and current product capabilities received by the equal-facts control.
-def service_boundaries(facts, route, channel):
+def service_boundaries(facts, route):
     boundaries = []
     for fact in facts:
         if fact["key"] == "eligibility":
@@ -224,7 +228,10 @@ def service_boundaries(facts, route, channel):
                 required_distinction="Only a warehouse intake record establishes warehouse receipt."))
         elif fact.get("tool") == "get_return_postage":
             boundaries.append(dict(question="return postage", verified_state=fact["value"],
-                required_distinction="A store postage entry identifies its own charge. Do not identify a customer's bank statement entry from that record alone."))
+                required_distinction="Only name a payer or amount when the return record states it. Missing postage is not free postage."))
+        elif fact["value"] == "statement_entry_unverified":
+            boundaries.append(dict(question="statement entry", decision="unverified",
+                required_distinction="Answer the customer's charge separately from store postage or refunds. The store entry cannot identify the charge, even if an amount looks similar."))
         elif fact.get("tool") == "get_return_authorization":
             boundaries.append(dict(question="return method", verified_state=fact["value"],
                 required_distinction="Give the verified method and payer if the customer asks how to return without paying."))
@@ -235,8 +242,6 @@ def service_boundaries(facts, route, channel):
         boundaries.append(dict(question="materials", required_distinction="Skip the photo request, not the eligibility check."))
     if route.get("bound_order") and not any(f["value"] in ("separate_item", "select_item") for f in facts):
         boundaries.append(dict(question="order", required_distinction="Identify no order again. Use the linked order."))
-    if channel == "email":
-        boundaries.append(dict(question="next step", required_distinction="A specific missing record can be named; no simulated controls."))
     return boundaries
 
 
@@ -254,17 +259,37 @@ def clarification_for(facts, route):
     return None
 
 
+def customer_fact(fact, locale):
+    if locale != "en":
+        return fact["text"]
+    text = fact.get("text_en") or fact["text"]
+    stamp = fact.get("as_of")
+    if stamp and stamp in text and DATE.fullmatch(stamp):
+        checked = date.fromisoformat(stamp)
+        return text.replace(stamp, f"{checked.day} {month_name[checked.month]} {checked.year}")
+    return text
+
+
 def compose(provider, identity, turns, facts, phase, *, route, locale, channel,
             direct=False, subject=None, plan=None, staff_replies=(), rewrite=None):
-    evidence = [dict(key=f["key"], text=f.get("text_en") or f["text"] if locale == "en" else f["text"],
-                     value=f["value"], variant=f.get("variant"), line_id=f.get("line_id"),
+    evidence = [dict(key=f["key"], text=customer_fact(f, locale),
+                     value=f["value"], variant=f.get("variant"), line_id=f.get("line_id"), record=f.get("tool"),
+                     return_id=f.get("return_id"),
                      source=f["source"], order_id=f.get("order_id"), unverified=f.get("unverified", [])) for f in facts]
     refers_to_reply = bool(plan and plan.get("history_reference"))
     active_turns = turns[-1:] if channel == "email" and staff_replies and not refers_to_reply and not direct else turns
     payload = dict(customer_messages=active_turns, subject=subject, channel=channel, language=locale,
                    bound_order=route.get("bound_order"), store_facts=evidence,
                    available_path=response_path(route, channel))
-    payload["available_path"]["clarification"] = clarification_for(facts, route)
+    path = payload["available_path"]
+    path["clarification"] = clarification_for(facts, route)
+    if path["control"]:
+        path["next_step"] = ("use_control_and_request_detail" if path["clarification"] and route["route"] != "bind"
+                             else "use_control")
+    elif path["clarification"]:
+        path["next_step"] = "request_detail"
+    else:
+        path["next_step"] = "answer_only"
     if staff_replies and (direct or refers_to_reply):
         payload["earlier_reviewed_staff_replies"] = staff_replies
     if not direct and plan is not None:
@@ -274,7 +299,7 @@ def compose(provider, identity, turns, facts, phase, *, route, locale, channel,
             need["kind"] == intent.get("service_kind") else need
             for need in plan["needs"] if need["mode"] != "declined"
         ]
-        payload["service_boundaries"] = service_boundaries(facts, route, channel)
+        payload["service_boundaries"] = service_boundaries(facts, route)
         if intent.get("edited"):
             # The free-text card edit is stored locally. Only already authorized text can travel upstream.
             payload["current_customer_preference"] = {
@@ -283,15 +308,6 @@ def compose(provider, identity, turns, facts, phase, *, route, locale, channel,
                 "condition": literal(intent.get("condition"), None, turns),
             }
     instruction, stage = REPLY, "direct" if direct else "compose"
-    if channel == "email" and not payload["available_path"]["clarification"]:
-        instruction += ("\nThe order context carries the facts this channel can use. No clarification is needed at this point. "
-                        "After the answer, stop. No generic reply invitation, customer homework, evidence request or follow-up promise. "
-                        "If a verified record is missing, say exactly what it does not establish. For a refund, avoid wording that "
-                        "suggests a physical return has reached us when its return scan cannot be verified.")
-    if not direct:
-        instruction += ("\nUse the relevant service boundary for the first sentence. If the customer asks two things, answer each "
-                        "in order. When the eligibility decision is pending, start with what can be checked or what the window records. "
-                        "Do not start with 'yes', '可以退' or '可以换'. Cover a limit only if it affects the current answer.")
     if rewrite:
         instruction += "\nCorrection for the rejected draft: " + REWRITE_GUIDANCE[rewrite]
         stage = "rephrase"
@@ -400,6 +416,11 @@ def stop_reason(reply, turns, facts, *, route=None, channel="chat"):
             if not re.search(rf"(?:未知|无法确认|不能确认|不确定|是否|能否|如果).{{0,12}}{re.escape(size)}", reply, re.I):
                 return "unsupported_availability"
     supplied = "\n".join(turns + [f["text"] for f in facts])
+    supplied_customer_dates = "\n".join([supplied, *(customer_fact(f, "en") for f in facts)])
+    verified_dates = {text.casefold() for match in CUSTOMER_DATE.finditer(supplied_customer_dates)
+                      for text in (match.group(), match.group(1))}
+    if any(match.group().casefold() not in verified_dates for match in CUSTOMER_DATE.finditer(reply)):
+        return "unsupported_amount_or_date"
     if not set(DATE.findall(reply)).issubset(DATE.findall(supplied)) or not amounts(reply).issubset(amounts(supplied)):
         return "unsupported_amount_or_date"
     return None

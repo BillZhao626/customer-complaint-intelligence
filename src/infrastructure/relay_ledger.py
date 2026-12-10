@@ -22,7 +22,6 @@ OUTPUT_CAP = 1000
 # Yuan per million tokens, equivalent to microyuan per token.
 PEAK_MISS, PEAK_HIT, PEAK_OUT = 2, Decimal("0.04"), 8
 MAX_RESERVE = INPUT_BOUND * PEAK_MISS + OUTPUT_CAP * PEAK_OUT
-FEE_CAP = (REQUEST_CAP - 1) * MAX_RESERVE
 
 
 def packed(value):
@@ -34,7 +33,9 @@ class BudgetStopped(PermissionError):
 
 
 class RelayLedger:
-    def __init__(self, path, env_path):
+    def __init__(self, path, env_path, *, request_cap=None):
+        if request_cap is not None and not 1 <= request_cap <= REQUEST_CAP:
+            raise ValueError(f"Request cap must be between 1 and {REQUEST_CAP}")
         config = dotenv_values(env_path, interpolate=False) if env_path else {}
         self.key = config.get("LLM_API_KEY")
         if not self.key or str(config.get("LLM_ENABLE_API")).lower() not in ("true", "1", "yes"):
@@ -43,12 +44,7 @@ class RelayLedger:
             os.environ[name] = "false"
         self.path = Path(path)
         self.path.parent.mkdir(parents=True,exist_ok=True)
-        self.transport = httpx.Client(timeout=38, trust_env=False, follow_redirects=False,
-                                      transport=httpx.HTTPTransport(retries=0,trust_env=False))
-        self.chat = ChatOpenAI(model=MODEL, api_key=self.key, base_url=ENDPOINT, temperature=0,
-                              max_tokens=OUTPUT_CAP, max_retries=0, timeout=38, stream_usage=True,
-                              http_client=self.transport, http_socket_options=(), extra_body={"thinking":{"type":"disabled"}})
-        with self.db() as db:
+        with self.db(write=True) as db:
             db.execute("""CREATE TABLE IF NOT EXISTS relay_requests (
                 identity TEXT PRIMARY KEY, wire_hash TEXT NOT NULL, stage TEXT NOT NULL, phase TEXT NOT NULL,
                 request_id TEXT NOT NULL UNIQUE, state TEXT NOT NULL, reserved INTEGER NOT NULL,
@@ -56,6 +52,25 @@ class RelayLedger:
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
             db.execute("""CREATE TABLE IF NOT EXISTS relay_control (
                 name TEXT PRIMARY KEY, value TEXT NOT NULL)""")
+            saved_cap = db.execute("SELECT value FROM relay_control WHERE name='request_cap'").fetchone()
+            requested_cap = REQUEST_CAP if request_cap is None else request_cap
+            if saved_cap:
+                self.request_cap = int(saved_cap["value"])
+                if request_cap is not None and self.request_cap != request_cap:
+                    raise BudgetStopped("The request cap is already fixed for this ledger")
+            elif db.execute("SELECT 1 FROM relay_requests LIMIT 1").fetchone():
+                self.request_cap = REQUEST_CAP
+                if requested_cap != self.request_cap:
+                    raise BudgetStopped("Use a new ledger for an independent budget")
+            else:
+                self.request_cap = requested_cap
+                db.execute("INSERT INTO relay_control VALUES ('request_cap', ?)", (str(self.request_cap),))
+        self.fee_cap = (self.request_cap - 1) * MAX_RESERVE
+        self.transport = httpx.Client(timeout=38, trust_env=False, follow_redirects=False,
+                                      transport=httpx.HTTPTransport(retries=0, trust_env=False))
+        self.chat = ChatOpenAI(model=MODEL, api_key=self.key, base_url=ENDPOINT, temperature=0,
+                              max_tokens=OUTPUT_CAP, max_retries=0, timeout=38, stream_usage=True,
+                              http_client=self.transport, http_socket_options=(), extra_body={"thinking": {"type": "disabled"}})
 
     @contextmanager
     def db(self, *, write=False):
@@ -80,7 +95,7 @@ class RelayLedger:
                 raise BudgetStopped("This pilot ledger is sealed")
             used,spend=db.execute("""SELECT count(*),coalesce(sum(coalesce(settled,reserved)),0)
                                       FROM relay_requests""").fetchone()
-            if used >= REQUEST_CAP or spend + reserve > FEE_CAP:
+            if used >= self.request_cap or spend + reserve > self.fee_cap:
                 raise BudgetStopped("Pilot request or fee cap reached")
             if reserve:
                 balance=db.execute("SELECT result_json FROM relay_requests WHERE identity='balance' AND state='completed'").fetchone()
@@ -177,10 +192,10 @@ class RelayLedger:
                  coalesce(sum(settled),0) AS measured,coalesce(sum(coalesce(settled,reserved)),0) AS accounted
                  FROM relay_requests GROUP BY phase,stage,state ORDER BY phase,stage,state""").fetchall()
             sealed=db.execute("SELECT 1 FROM relay_control WHERE name='sealed'").fetchone() is not None
-        return dict(request_cap=REQUEST_CAP,requests=sum(r["requests"] for r in rows),
+        return dict(request_cap=self.request_cap,requests=sum(r["requests"] for r in rows),
                     peak_settled_cny=sum(r["measured"] for r in rows)/1000000,
                     peak_accounted_cny=sum(r["accounted"] for r in rows)/1000000,
-                    fee_cap_cny=FEE_CAP/1000000,rows=[dict(r) for r in rows],sealed=sealed)
+                    fee_cap_cny=self.fee_cap/1000000,rows=[dict(r) for r in rows],sealed=sealed)
 
     def seal(self):
         with self.db(write=True) as db:

@@ -37,13 +37,15 @@ def main():
     parser.add_argument("--casebook", type=Path)
     parser.add_argument("--phase", choices=("development","confirmation","reserve","browser"),default="browser")
     parser.add_argument("--ledger", type=Path)
+    parser.add_argument("--request-cap", type=int, help="Fix the request cap when creating a new live ledger")
     parser.add_argument("--sandbox-mail", action="store_true",
                         help="Allow staff-attested simulated mail for the local demo customer")
     parser.add_argument("--return-demo", action="store_true", help="Install independent simulated return records")
     parser.add_argument("--live-env", type=Path)
     options = parser.parse_args()
     eligible, provider = [], None
-    if any((options.live_env, options.casebook, options.ledger, options.sandbox_mail)):
+    if any((options.live_env, options.casebook, options.ledger, options.sandbox_mail,
+            options.request_cap is not None)):
         if not (options.live_env and options.ledger and (options.casebook or options.sandbox_mail)):
             parser.error("--live-env and --ledger require --casebook or --sandbox-mail")
         from src.application.relay_corpus import load_casebook
@@ -52,7 +54,7 @@ def main():
             casebook, _ = load_casebook(options.casebook)
             eligible = [row for row in casebook["cases"] if row["rights"]["provider"] is True
                         and (options.phase == "browser" or row["split"] == options.phase)]
-        provider = RelayLedger(options.ledger,options.live_env)
+        provider = RelayLedger(options.ledger, options.live_env, request_cap=options.request_cap)
         provider.balance()
     app = create_relay(options.state, options.port, provider=provider, eligible=eligible,
                        phase=options.phase, sandbox_mail=options.sandbox_mail, return_demo=options.return_demo)

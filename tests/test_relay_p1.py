@@ -6,13 +6,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
 from relay import create_relay
-from src.application.relay_intelligence import stop_reason
+from src.application.relay_intelligence import customer_fact, stop_reason
 from src.application.relay_pilot import RelayPilotMail, quality_with_verified_dates
 from src.application.relay_service import Need, serve, staff_facts
+from src.infrastructure.relay_ledger import BudgetStopped, RelayLedger
 from src.infrastructure.relay_store import RelayStore
 
 
@@ -45,6 +47,57 @@ def need(kind, quote, *, mode="question", item="", separate=False, variants=(), 
 
 
 class RelayP1Test(unittest.TestCase):
+    def test_independent_ledger_cap_survives_reopening(self):
+        with TemporaryDirectory() as folder, patch("src.infrastructure.relay_ledger.ChatOpenAI"):
+            root = Path(folder)
+            env = root / "pilot.env"
+            env.write_text("LLM_ENABLE_API=true\nLLM_API_KEY=fixture\n", encoding="utf-8")
+            path = root / "ledger.sqlite3"
+            ledger = RelayLedger(path, env, request_cap=2)
+            try:
+                ledger.begin("one", {}, "fixture", "test", 0)
+                reopened = RelayLedger(path, env)
+                try:
+                    reopened.begin("two", {}, "fixture", "test", 0)
+                    with self.assertRaises(BudgetStopped):
+                        reopened.begin("three", {}, "fixture", "test", 0)
+                    self.assertEqual(reopened.report()["request_cap"], 2)
+                finally:
+                    reopened.transport.close()
+                with self.assertRaises(BudgetStopped):
+                    RelayLedger(path, env, request_cap=3)
+            finally:
+                ledger.transport.close()
+
+    def test_payment_entry_cannot_be_inferred_from_related_return_records(self):
+        with TemporaryDirectory() as folder:
+            store = RelayStore(Path(folder) / "store.sqlite3")
+            store.install_return_demo()
+            facts, decision = serve(store["RTN-321"], [
+                need("statement_entry", "账单上这笔费用是什么？", review=True),
+                need("return_postage", "浴巾退货的运费是多少？", item="浴巾"),
+                need("refund_status", "浴巾退款到哪一步了？", item="浴巾"),
+            ])
+            by_tool = {fact["tool"]: fact for fact in facts}
+            self.assertEqual(by_tool["payment_record_scope"]["record_ids"], [])
+            self.assertIn("bank_debit", by_tool["payment_record_scope"]["unverified"])
+            self.assertEqual(by_tool["get_return_postage"]["postage_cents"], [950])
+            self.assertEqual(by_tool["refund_status"]["refund_cents"], [6200])
+            self.assertEqual(decision["route"], "direct")
+
+    def test_customer_date_uses_the_bound_scan_without_accepting_another_date(self):
+        with TemporaryDirectory() as folder:
+            store = RelayStore(Path(folder) / "store.sqlite3")
+            store.install_return_demo()
+            facts, decision = serve(store["RTN-320"],
+                                    [need("return_tracking", "Has the running shoes return arrived?")])
+            body = customer_fact(facts[0], "en")
+            self.assertIn("8 December 2026", body)
+            self.assertNotIn("2026-12-08", body)
+            self.assertIsNone(stop_reason(body, [], facts, route=decision, channel="email"))
+            self.assertEqual(stop_reason(body.replace("8 December", "18 December"), [], facts,
+                                         route=decision, channel="email"), "unsupported_amount_or_date")
+
     def test_new_mail_requires_staff_source_attestation_and_unique_operation_scope(self):
         with TemporaryDirectory() as tmp:
             provider = FixtureProvider()
