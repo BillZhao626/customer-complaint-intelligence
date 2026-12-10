@@ -34,7 +34,7 @@ ITEM_TERMS = {
     "HEAD": ("headphones", "earphones", "earbud", "earbuds"), "MUG": ("cup", "bottle", "tumbler", "mug"),
     "TOWEL": ("towel", "towels"), "LAMP": ("lamp", "light"), "COFFEE": ("coffee machine",),
 }
-LINE_SCOPED = frozenset(("return", "exchange", "refund_options", "refund_only", "inventory", "product"))
+LINE_SCOPED = frozenset(("return", "exchange", "refund_only", "inventory", "product"))
 VARIANT_EN = {"黑色": "black", "蓝色": "blue", "标准款": "standard"}
 
 
@@ -241,8 +241,11 @@ def tools_for(order, kind, line, variants, *, material=None):
                              "The available records cannot confirm whether we received the return.",
                              tool="return_shipment_status")
         return [reverse, delivery(order)] if order["shipments"] else [reverse]
-    if kind == "refund_status":
-        return [refund(order)]
+    if kind in ("refund_status", "refund_options"):
+        checked = [refund(order)]
+        if kind == "refund_options" and order["status"] == "cancelled":
+            checked.insert(0, delivery(order))
+        return checked
     if kind in ("missing", "order"):
         return [order_contents(order, packing=kind == "missing", line=line if kind == "missing" else None)]
     if kind == "product":
@@ -254,8 +257,8 @@ def tools_for(order, kind, line, variants, *, material=None):
                            "现有规则没有说明这件商品是否可不退货直接退款。",
                            "The available policy doesn't say whether a refund without a return applies here.",
                            line=line)]
-    if kind in ("return", "exchange", "refund_options"):
-        checked = policy(order, line, "return" if kind == "refund_options" else kind)
+    if kind in ("return", "exchange"):
+        checked = policy(order, line, kind)
         if material and material["status"] == "received":
             checked["text"] += "已收到这笔订单的照片，照片内容仍待核。"
             checked["text_en"] += " We have the photo; it is pending review."
@@ -263,13 +266,16 @@ def tools_for(order, kind, line, variants, *, material=None):
     return []
 
 
-def serve(order, needs, *, material=None, unavailable=False, human_requested=False, edited=None):
+def serve(order, needs, *, material=None, unavailable=False, human_requested=False, edited=None,
+          current_text=None, service_complaint_quotes=()):
     findings, offers = [], []
     active = [need for need in needs if need.mode != "declined"]
     route = dict(route="general", declared_unavailable=unavailable,
                  bound_order=order["id"] if order else None, intent=None)
     if human_requested:
         route["route"] = "human"
+        if edited and edited.get("edited") and all(n.kind in ("human", edited.get("service_kind")) for n in active):
+            route["intent"] = edited
     if not order:
         if route["route"] != "human" and any(n.kind not in ("human", "complaint") for n in active):
             route["route"] = "bind"
@@ -277,16 +283,20 @@ def serve(order, needs, *, material=None, unavailable=False, human_requested=Fal
 
     for need in active:
         line = line_for(order, need, require_item_match=need.kind == "complaint")
-        separate_item = need.separate and need.kind not in ("complaint", "human")
+        service_complaint = need.kind == "complaint" and any(
+            need.quote in q or q in need.quote for q in service_complaint_quotes)
+        separate_item = need.separate and need.kind != "human" and not service_complaint
         if separate_item or (need.kind in LINE_SCOPED and not line):
             findings.append(selected_line_fact(order, separate_item))
             continue
         edit_matches = bool(edited and edited.get("edited") and line and
                             edited.get("line_id") == line["line_id"] and edited.get("service_kind") == need.kind)
         if edit_matches:
-            current_variants = [v for v in need.variants if v.casefold() in need.quote.casefold()]
+            latest = current_text or need.quote
+            current_variants = [v for v in need.variants if re.search(
+                rf"(?<![A-Za-z0-9]){re.escape(v)}(?![A-Za-z0-9])", latest, re.I)]
             prior_size = [edited["size"]] if edited.get("size") else []
-            condition = need.condition if need.condition and need.condition in need.quote else edited["condition"]
+            condition = need.condition if need.condition and need.condition in latest else edited["condition"]
             need = need.model_copy(update=dict(variants=current_variants or prior_size, condition=condition))
         variants = need.variants
         if edit_matches:

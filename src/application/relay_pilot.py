@@ -30,6 +30,8 @@ def read_context(provider, identity, email, turns, phase, order, material, *,
     locale = locale_for(turns[-1:])
     try:
         plan, interpretation = intelligence.analyze(provider, identity, turns, phase, order=order, subject=subject, staff_replies=staff_replies)
+    except intelligence.InterpretationRejected as failure:
+        plan, interpretation, issue = None, failure.response, "interpretation_rejected"
     except BudgetStopped:
         if strict:
             raise
@@ -54,7 +56,9 @@ def read_context(provider, identity, email, turns, phase, order, material, *,
             NO_PHOTO.search(t) or legacy.DECLINED.search(t) for t in turns)
             or (material and material["status"] == "unavailable"))
         facts, decision = relay_service.serve(order, plan.needs, material=material, unavailable=unavailable,
-            human_requested=legacy.explicit_human_request(turns[-1]), edited=edited)
+            human_requested=legacy.explicit_human_request(turns[-1]), edited=edited, current_text=turns[-1],
+            service_complaint_quotes=[i.evidence for i in plan.issues
+                                      if i.kind == "complaint" and i.source in ("support", "store")])
     return dict(analysis=analysis, plan=plan.model_dump() if plan else None,
                 analysis_run=interpretation, analysis_issue=issue, service_facts=facts,
                 decision=decision, locale=locale)
@@ -136,8 +140,12 @@ def quality_with_verified_dates(inherited, run, data, reply, accepted):
     trace=run.metadata.get("relay_pilot")
     if not trace or not reply:
         return result
-    dates={stamp for fact in trace["service_facts"] if fact["key"] in ("refund", "delivery")
-           for stamp in intelligence.DATE.findall(fact["text"])}
+    dates = {}
+    for fact in trace["service_facts"]:
+        if fact["key"] not in ("refund", "delivery"):
+            continue
+        for stamp in intelligence.DATE.findall(fact["text"]):
+            dates.setdefault(stamp, set()).add(fact["key"])
     if not dates:
         return result
     excluded=[]
@@ -145,8 +153,13 @@ def quality_with_verified_dates(inherited, run, data, reply, accepted):
         quote=finding["quote"]
         if finding["code"]!="unverified_contact_channel" or quote not in dates:
             continue
-        context=rf"(?:更新(?:时间|日期)?(?:是|为|于)?|updated (?:on|at)|物流记录[（(]|(?:outbound )?scan(?: [(]| from | on |,? dated ))\s*{quote}"
-        hits=re.findall(context,reply,re.I)
+        phrases = []
+        if "refund" in dates[quote]:
+            phrases.append(r"更新(?:时间|日期)?(?:是|为|于)?|updated (?:on|at)")
+        if "delivery" in dates[quote]:
+            phrases.append(r"(?:发运|出库)物流记录[（(]|outbound scan(?: [(]| from | on |,? dated )")
+        context = rf"(?:{'|'.join(phrases)})\s*{re.escape(quote)}"
+        hits = re.findall(context, reply, re.I)
         if hits and len(hits)==reply.count(quote):
             excluded.append(finding)
     if not excluded:
@@ -212,17 +225,28 @@ class RelayPilotMail:
         trace = parent.metadata.get("relay_pilot", {})
         return self.sandbox_intake and trace.get("input_scope") == "staff_attested_sandbox"
 
+    @staticmethod
+    def provider_history(parent, context_messages):
+        trace = parent.metadata.get("relay_pilot", {})
+        allowed = set(trace.get("provider_staff_hashes", ()))
+        if (trace.get("reply_run") or {}).get("provider_id") and not trace.get("output_issue"):
+            allowed.add(digest(trace["reply"]))
+        customers = [m["body"] for m in context_messages if m["role"] == "customer"]
+        staff = [m["body"] for m in context_messages
+                 if m["role"] == "assistant_simulation" and digest(m["body"]) in allowed]
+        return customers, staff
+
     def validate_followup_ui(self, parent, body, *, context_messages, subject):
         if not self.followup_allowed(parent):
             raise PermissionError("This thread does not allow sandbox follow-ups")
-        self.admit_sandbox(subject, "\n".join([*(row["body"] for row in context_messages), body]))
+        customers, staff = self.provider_history(parent, context_messages)
+        self.admit_sandbox(subject, "\n".join([*customers, *staff, body]))
 
     def generate_followup_ui(self, parent, body, operation_id, *, context_messages, subject):
         self.validate_followup_ui(parent, body, context_messages=context_messages, subject=subject)
         trace = parent.metadata["relay_pilot"]
         order = self.resolve(subject, body, trace.get("bound_order"))
-        history = [row["body"] for row in context_messages if row["role"] == "customer"]
-        staff_replies = [row["body"] for row in context_messages if row["role"] == "assistant_simulation"]
+        history, staff_replies = self.provider_history(parent, context_messages)
         email = EmailInput(email_id=f"relay-mail-{operation_id}", subject=subject,
                            body=assemble_context(context_messages, subject=subject, body=body))
         return self.generate(email, [*history, body], order, "staff_attested_sandbox", operation_id,
@@ -236,7 +260,8 @@ class RelayPilotMail:
         identity = f"mail:p1:{operation_id}"
         trace = read_context(self.provider, identity, email, turns, self.phase, order, None,
                              subject=subject, strict=True, staff_replies=staff_replies)
-        trace.update(input_scope=admission, bound_order=order["id"] if order else None)
+        trace.update(input_scope=admission, bound_order=order["id"] if order else None,
+                     provider_staff_hashes=[digest(text) for text in staff_replies])
         draft(self.provider, identity, trace, turns, self.phase, "email", subject, strict=True, staff_replies=staff_replies)
         started = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         interpretation, reply = trace["analysis_run"], trace["reply_run"]

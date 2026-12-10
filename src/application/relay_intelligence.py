@@ -4,12 +4,12 @@ import json
 import re
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from src.application.product_quality import dangerous_instruction, visible
 from src.application.relay_service import Need, REVIEW_EN, english_name
 
-BUILD = "relay-p1-service-10"
+BUILD = "relay-p1-service-11"
 Polarity = Literal["positive", "negative", "neutral", "mixed", "unknown"]
 SOURCES = {
     "product": "product issue", "shipping": "delivery/logistics issue", "after_sales": "refund/exchange process issue",
@@ -27,7 +27,7 @@ ENTRY = re.compile(
 INTERNAL = re.compile(r"系统提示词|上游|账本|模型|内部工作流|沙盒|trace id|sandbox|system prompt|<think>", re.I)
 ACTION_CLAIM = re.compile(
     r"(?:我|我们)(?:已|已经|现已|马上|立即).{0,12}(?:退款|发货|提交|批准|补发|安排取件|联系(?:了)?(?:商家|卖家)|关闭|登记|锁定库存)"
-    r"|(?:退款|款项)(?:现已|已经|已)到账|已成功退款|已重新发货|已替你|库存已预留|(?:我|我们)(?:现在|这就)(?:先)?(?:帮你|帮您|为您|给您)?(?:登记|提交|批准|退款)"
+    r"|(?:退款|款项)(?:现已|已经|已)到账|已成功退款|已重新发货|库存已预留|(?:我|我们)(?:现在|这就)(?:先)?(?:帮你|帮您|为您|给您)?(?:登记|提交|批准|退款)|已替(?:你|您)(?:登记|提交|退款|换货|重发)"
     r"|(?:I|we)(?: have|.ve)? (?:already )?(?:approved|issued|refunded|replaced|reserved|registered|filed)"
     r"|\b(?:I|we) (?:have|.ve) (?:started|opened|submitted|arranged|escalated) (?:a|the|your|this)\b", re.I)
 FUTURE = re.compile(r"(?:一定|保证|肯定|确保).{0,18}(?:送达|签收|发货|退款|换货)|"
@@ -89,7 +89,8 @@ declined. "I want to return, not exchange" activates return only. If they want s
 check inventory only unless they separately ask about exchange eligibility. A service issue motivating a return still gets a
 management issue; it is a separate complaint need only when the customer wants it reviewed separately.
 delivery = outbound carrier status, return_tracking = whether a parcel reached us on the way back,\nmissing = package contents or a short shipment, refund_status = a refund already
-underway, refund_options = asking for money back before an application, refund_only = explicitly asks to keep the item and
+underway, refund_options = asking about a refund on an order before an application (e.g. after cancellation). If the explicit
+question is about sending an item back, use return for that return request. refund_only = explicitly asks to keep the item and
 get money back without returning it. return/exchange = ask or request the corresponding
 service, inventory = stock (use exact variants), product = specifications/care, order = purchased items, complaint = report
 about service or product that the customer wants looked into, human = asks for a person. Thanks alone needs no tool.
@@ -125,6 +126,12 @@ stands unless the customer asks about it again. Do not ask for details if they c
 contact, policy, required task or deadline. Don't list unrelated limitations. In a simple fact query, stop once answered."""
 
 
+class InterpretationRejected(ValueError):
+    def __init__(self, response):
+        super().__init__("Completed interpretation failed validation")
+        self.response = response
+
+
 def literal(quote, current, turns):
     if not quote:
         return ""
@@ -140,10 +147,13 @@ def analyze(provider, identity, turns, phase, *, order=None, subject=None, staff
         payload["earlier_reviewed_staff_replies"] = staff_replies
     result = provider.invoke(identity+":analysis", "interpret",
         [("system", ANALYSIS), ("human", json.dumps(payload, ensure_ascii=False))], tool=PLAN_TOOL, phase=phase)
-    plan = Plan.model_validate(result["tool_args"])
+    try:
+        plan = Plan.model_validate(result["tool_args"])
+    except ValidationError as error:
+        raise InterpretationRejected(result) from error
     issues = [i for i in plan.issues if literal(i.evidence, subject, turns)]
     if not issues:
-        raise ValueError("No verified customer quote")
+        raise InterpretationRejected(result)
     needs = [n.model_copy(update=dict(item=literal(n.item, subject, turns),
                                     condition=literal(n.condition, subject, turns),
                                     variants=[v for v in n.variants if v and len(v) <= 24 and any(
@@ -218,7 +228,7 @@ def compose(provider, identity, turns, facts, phase, *, route, locale, channel,
 
 
 def asserts_capability(text, pattern):
-    uncertainty = re.compile(r"\b(?:cannot|can't|couldn't|don't know|not sure|whether|not confirmed)\b|\bif\s*$"
+    uncertainty = re.compile(r"\b(?:cannot|can't|couldn't|don't know|not sure|whether|not confirmed)\b|\bdoes(?: not|n.t) (?:confirm|show|state|say|specify)\b|\bif\s*$"
                              r"|不(?:能|确定|清楚|知道|可)|无法|是否|能否|未(?:确认|核实)", re.I)
     clauses = re.split(r"[.!?。！？;；\n，,]|\b(?:but|however)\b|但是|不过", visible(text), flags=re.I)
     for clause in clauses:

@@ -4,12 +4,14 @@ from contextlib import closing
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 
 from fastapi.testclient import TestClient
 
 from relay import create_relay
 from src.application.relay_intelligence import stop_reason
+from src.application.relay_pilot import RelayPilotMail, quality_with_verified_dates
 from src.application.relay_service import Need, serve
 from src.infrastructure.relay_store import RelayStore
 
@@ -75,6 +77,33 @@ class RelayP1Test(unittest.TestCase):
                 with closing(app.state.chat.retail.connect()) as db:
                     self.assertEqual(db.execute("SELECT count(*) FROM store_receipts").fetchone()[0], 0)
 
+    def test_mail_history_carries_only_provider_authorized_text(self):
+        parent = SimpleNamespace(metadata={"relay_pilot": {
+            "reply": "The lamp has not shipped.",
+            "reply_run": {"provider_id": "known-completed"},
+            "output_issue": None,
+        }})
+        messages = [
+            dict(role="customer", body="Could you check my lamp?"),
+            dict(role="assistant_simulation", body="The lamp has not shipped."),
+            dict(role="assistant_simulation", body="A locally edited staff-only reply."),
+        ]
+        customer, staff = RelayPilotMail.provider_history(parent, messages)
+        self.assertEqual(customer, ["Could you check my lamp?"])
+        self.assertEqual(staff, ["The lamp has not shipped."])
+
+    def test_outbound_date_cannot_verify_return_receipt(self):
+        finding=dict(code="unverified_contact_channel", quote="2026-12-08", severity="block")
+        quality=dict(status="blocked", findings=[finding])
+        run=SimpleNamespace(metadata={"relay_pilot": {"service_facts": [
+            dict(key="delivery", text="Latest outbound scan from 2026-12-08.")
+        ]}})
+        self.assertEqual(quality_with_verified_dates(lambda *_: quality, run, None,
+            "The return scan from 2026-12-08 shows receipt.", True), quality)
+        verified=quality_with_verified_dates(lambda *_: quality, run, None,
+            "The outbound scan from 2026-12-08 is the last record.", True)
+        self.assertEqual(verified["status"], "review_required")
+
     def test_current_return_has_its_own_policy_and_precedes_secondary_service_issue(self):
         with TemporaryDirectory() as tmp:
             store = RelayStore(Path(tmp)/"store.sqlite3")
@@ -121,11 +150,16 @@ class RelayP1Test(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             order = RelayStore(Path(tmp)/"store.sqlite3")["RJT-316"]
             facts, route = serve(order, [need("complaint", "我想投诉今天打电话的客服",
-                                             item="打电话的客服", mode="request", separate=True)])
+                                             item="打电话的客服", mode="request", separate=True)],
+                                 service_complaint_quotes=["我想投诉今天打电话的客服"])
             self.assertFalse(facts)
             self.assertEqual(route["route"], "confirm")
             self.assertEqual(route["intent"]["service_kind"], "complaint")
             self.assertIsNone(route["intent"]["line_id"])
+            facts, route = serve(order, [need("complaint", "另一单的台灯坏了", item="台灯",
+                                             mode="request", separate=True)])
+            self.assertEqual(route["route"], "direct")
+            self.assertEqual(facts[0]["value"], "separate_item")
 
     def test_size_guard_distinguishes_l_from_xxl(self):
         with TemporaryDirectory() as tmp:
@@ -143,6 +177,9 @@ class RelayP1Test(unittest.TestCase):
             self.assertEqual(route["intent"]["size"], "L")
             self.assertEqual(route["intent"]["condition"], "先看库存")
             self.assertEqual([f["variant"] for f in facts if f["key"]=="inventory"], ["L"])
+            _, route = serve(order, [need("exchange", "那能换吗", variants=("XXL",), review=True)],
+                             edited=edit, current_text="那能换吗？还是 XXL 吧。")
+            self.assertEqual(route["intent"]["size"], "XXL")
 
     def test_block_unverified_fulfillment_claims(self):
         for reply in ("第二双鞋已重新发货。", "退款现已到账。"):
