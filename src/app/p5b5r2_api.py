@@ -32,6 +32,20 @@ def state_for(store,case_id):
         else:state.update('customer' if message['role']=='customer' else 'assistant',body)
     return state
 
+def relay_read_sources(trace):
+    labels = {
+        "return_shipment_status": "退件物流", "get_return_authorization": "寄回方式",
+        "get_return_postage": "退货运费", "refund_status": "退款进度",
+    }
+    order = trace.get("bound_order")
+    return [
+        dict(id=f"relay-read-{i}", label=labels.get(fact.get("tool"), "订单核查"), body=fact["text"],
+             provenance=" · ".join(filter(None, ("Relay Store SQLite", order, fact.get("as_of")))))
+        for i, fact in enumerate(trace.get("service_facts", []))
+        if order and fact.get("order_id") == order
+    ]
+
+
 def supersede_local_requests(actions,parent,child,source_events):
     """Append operational revisions; original model experiment receipts stay intact."""
     from uuid import uuid4
@@ -237,8 +251,10 @@ def create(db_path, *, web_directory=None, evidence=None, live_driver=None, revi
         result['conversation_state']=state.extract()
         result['timeline']=[dict(role=m['role'],body=m['text'],source='source_context_not_delivery_receipt') for m in state.messages]
         relay_run = c['run'].metadata.get('relay_pilot')
-        if relay_run and relay_run.get('output_issue'):
-            result['source_label'] = '查询记录已保留 · 本次回复需人工补充'
+        if relay_run:
+            result['sources'][1:1] = relay_read_sources(relay_run)
+            if relay_run.get('output_issue'):
+                result['source_label'] = '查询记录已保留 · 本次回复需人工补充'
         result['live_dispatch']='EXPLICIT_NEW_MAIL_ONLY'
         followup_allowed = getattr(live_driver, 'followup_allowed', None)
         if followup_allowed is not None:

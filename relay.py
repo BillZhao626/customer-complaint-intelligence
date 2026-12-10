@@ -8,10 +8,13 @@ from src.app.p7_m2_chat_api import create
 from src.infrastructure.relay_store import RelayStore
 from src.application.relay_pilot import RelayPilotChat, RelayPilotMail, quality_with_verified_dates
 
-def create_relay(folder, port=8792, *, provider=None, eligible=(), phase="relay_browser", sandbox_mail=False):
+def create_relay(folder, port=8792, *, provider=None, eligible=(), phase="relay_browser", sandbox_mail=False,
+                 return_demo=False):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     retail = RelayStore(folder / "chat.sqlite3")
+    if return_demo:
+        retail.install_return_demo()
     for case in eligible:
         if case["order_id"] not in retail:
             raise ValueError(f"{case['id']} has no bound demo order")
@@ -36,6 +39,7 @@ def main():
     parser.add_argument("--ledger", type=Path)
     parser.add_argument("--sandbox-mail", action="store_true",
                         help="Allow staff-attested simulated mail for the local demo customer")
+    parser.add_argument("--return-demo", action="store_true", help="Install independent simulated return records")
     parser.add_argument("--live-env", type=Path)
     options = parser.parse_args()
     eligible, provider = [], None
@@ -51,7 +55,7 @@ def main():
         provider = RelayLedger(options.ledger,options.live_env)
         provider.balance()
     app = create_relay(options.state, options.port, provider=provider, eligible=eligible,
-                       phase=options.phase, sandbox_mail=options.sandbox_mail)
+                       phase=options.phase, sandbox_mail=options.sandbox_mail, return_demo=options.return_demo)
     uvicorn.run(app,host="127.0.0.1",port=options.port)
 
 

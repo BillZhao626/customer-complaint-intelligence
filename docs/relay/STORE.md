@@ -11,3 +11,17 @@
 - `python -B -m unittest tests.test_relay_store` 检查新库、作用域及无授权时零回执。`scripts/verify_relay_browser.cjs` 复演客户、客服、管理、上传凭证、回执与查看进度。
 
 订单、商品变体、物流包裹和确认写入的关系参考了 [τ²-Bench 零售规则](https://github.com/sierra-research/tau2-bench/blob/main/data/tau2/domains/retail/policy.md) 和 [Olist 数据说明](https://www.kaggle.com/olistbr/brazilian-ecommerce/home/)。
+
+## 退件与寄回费用
+
+在独立状态目录用以下命令装载三笔额外的合成退货订单。常规种子和此前的确认案例继续使用原业务快照。相同状态目录重复启动保留先前记录。
+
+    python -B relay.py --state .local/p4/relay-return-demo --return-demo
+
+SQLite 按订单行关联退货授权，另查承运扫描、仓库收件和商家运费入账。退款以同一退货编号关联。有多条退货记录时先确认编号。客户授权核查后，事务核验退货编号、订单和订单行，回执记录本地核查。银行实际扣款与到账由支付渠道确认。
+
+| 演示订单 | 可核实的事实 |
+|---|---|
+| RTN-320 | 跑鞋退件的承运记录显示送达，仓库暂无确认收件记录。 |
+| RTN-321 | 浴巾退件已由仓库登记，有 ¥9.50 的商家运费记录，对应 ¥62.00 退款仍在处理。保温杯是另一个订单行。 |
+| RTN-322 | 收纳袋退货已获授权，可用现有预付面单 RTLBL322，运费由商家承担。 |

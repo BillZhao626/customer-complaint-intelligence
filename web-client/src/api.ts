@@ -2,7 +2,7 @@ export type Summary = {
   case_id: string; subject: string; preview: string; status: string; state: string;
   revision: number; updated_at: string; blocked: boolean; source_kind: string;
 };
-export type Source = { id: string; label: string; body: string };
+export type Source = { id: string; label: string; body: string; provenance?: string };
 export type Finding = { code?: string; message?: string; detail?: string; severity: string };
 export type Detail = {
   scoped_mail_followup?: boolean;

@@ -9,7 +9,7 @@ import sqlite3
 from uuid import uuid4
 
 from src.domain.contracts import digest
-from src.infrastructure.relay_store_seed import AS_OF, DEMO_CUSTOMER, RETURN_WINDOWS, seed
+from src.infrastructure.relay_store_seed import AS_OF, DEMO_CUSTOMER, RETURN_WINDOWS, seed, seed_return_demo
 
 SCHEMA = Path(__file__).with_suffix(".sql")
 SOURCE = "Relay Store 业务记录"
@@ -54,6 +54,19 @@ class RelayStore(Mapping):
             db.execute("ALTER TABLE store_requests ADD COLUMN service_kind TEXT")
         if "line_id" not in requests:
             db.execute("ALTER TABLE store_requests ADD COLUMN line_id INTEGER")
+        if "return_id" not in requests:
+            db.execute("ALTER TABLE store_requests ADD COLUMN return_id TEXT REFERENCES store_return_authorizations(id)")
+        refunds = {row["name"] for row in db.execute("PRAGMA table_info(store_refunds)")}
+        if "return_id" not in refunds:
+            db.execute("ALTER TABLE store_refunds ADD COLUMN return_id TEXT REFERENCES store_return_authorizations(id)")
+
+    def install_return_demo(self):
+        """Add independent demo records without changing any existing order or study fixture."""
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM store_metadata WHERE name='return-demo'").fetchone():
+                seed_return_demo(db)
+                db.execute("INSERT INTO store_metadata VALUES ('return-demo','1')")
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=12)
@@ -115,8 +128,15 @@ class RelayStore(Mapping):
                 WHERE order_id=? ORDER BY checked_at DESC,id""", (order_id,))]
             parcels = [dict(item) for item in db.execute("""SELECT shipment_id,line_id,quantity
                 FROM store_shipment_items WHERE order_id=? ORDER BY shipment_id,line_id""", (order_id,))]
-            refunds = [dict(item) for item in db.execute("""SELECT id,amount_cents,status,updated_at
+            refunds = [dict(item) for item in db.execute("""SELECT id,amount_cents,status,updated_at,return_id
                 FROM store_refunds WHERE order_id=? ORDER BY updated_at DESC,id""", (order_id,))]
+            returns = [dict(record) for record in db.execute("""SELECT *
+                FROM store_return_authorizations WHERE order_id=? ORDER BY authorized_on DESC,id""", (order_id,))]
+            for record in returns:
+                record["events"] = [dict(event) for event in db.execute("""SELECT id,status,occurred_on
+                    FROM store_return_events WHERE return_id=? ORDER BY occurred_on DESC,id""", (record["id"],))]
+                record["postage"] = [dict(charge) for charge in db.execute("""SELECT id,amount_cents,posted_on
+                    FROM store_return_postage WHERE return_id=? ORDER BY posted_on DESC,id""", (record["id"],))]
         order = dict(row)
         eligibility = "pending"
         if row["entry_open"] and days is not None and policy:
@@ -135,7 +155,7 @@ class RelayStore(Mapping):
                                  inventory={r["variant"]: availability(r["quantity"]) for r in inventory},
                                  availability_records=inventory, policy=dict(policy) if policy else None),
                     line_items=line_items, line_services=line_services, shipments=shipments,
-                    parcels=parcels, refunds=refunds)
+                    parcels=parcels, refunds=refunds, returns=returns)
 
     def claim_mail_input(self, operation, scope):
         fingerprint = digest(scope)
@@ -167,12 +187,17 @@ class RelayStore(Mapping):
                 "SELECT 1 FROM store_order_items WHERE order_id=? AND line_id=?", (order_id, line_id)
         ).fetchone():
             raise KeyError("order line")
+        return_id = intent.get("return_id")
+        if return_id and not db.execute("""SELECT 1 FROM store_return_authorizations
+                   WHERE id=? AND order_id=? AND line_id=?""", (return_id, order_id, line_id)).fetchone():
+            raise KeyError("return authorization scope")
         db.execute("""INSERT INTO store_requests
             (id,order_id,session_id,operation_id,goal,requested_variant,customer_condition,
-             interaction_revision,status,created_at,updated_at,service_kind,line_id)
-            VALUES (?,?,?,?,?,?,?,?,'received',?,?,?,?)""",
+             interaction_revision,status,created_at,updated_at,service_kind,line_id,return_id)
+            VALUES (?,?,?,?,?,?,?,?,'received',?,?,?,?,?)""",
                    (request_id, order_id, session, operation, intent["goal"], intent.get("size"),
-                    intent.get("condition"), revision, timestamp, timestamp, intent.get("service_kind"), line_id))
+                    intent.get("condition"), revision, timestamp, timestamp, intent.get("service_kind"), line_id,
+                    return_id))
         db.execute("INSERT INTO store_receipts VALUES (?,?,'register_review',?,?)",
                    (receipt_id, request_id, timestamp, identity))
         if material and material["status"] == "received":
@@ -186,12 +211,15 @@ class RelayStore(Mapping):
 
     def request_for_session(self, db, session, request_id):
         row = db.execute("""SELECT q.id AS request_id,q.order_id,q.status,q.goal,q.requested_variant,
-            q.customer_condition,q.updated_at,q.service_kind,q.line_id,r.id AS receipt_id,r.issued_at
+            q.customer_condition,q.updated_at,q.service_kind,q.line_id,q.return_id,r.id AS receipt_id,r.issued_at
             FROM store_requests q JOIN store_receipts r ON r.request_id=q.id
             WHERE q.session_id=? AND q.id=?""", (session, request_id)).fetchone()
         if row is None:
             raise KeyError(request_id)
-        return dict(row, status_text=REQUEST_STATES[row["status"]])
+        record = dict(row)
+        if record["return_id"] is None:
+            del record["return_id"]
+        return dict(record, status_text=REQUEST_STATES[row["status"]])
 
     def latest_request(self, db, session, order_id):
         row = db.execute("""SELECT id FROM store_requests WHERE session_id=? AND order_id=?

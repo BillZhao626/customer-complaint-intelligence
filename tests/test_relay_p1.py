@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from relay import create_relay
 from src.application.relay_intelligence import stop_reason
 from src.application.relay_pilot import RelayPilotMail, quality_with_verified_dates
-from src.application.relay_service import Need, serve
+from src.application.relay_service import Need, serve, staff_facts
 from src.infrastructure.relay_store import RelayStore
 
 
@@ -70,6 +70,8 @@ class RelayP1Test(unittest.TestCase):
                 self.assertEqual(trace["input_scope"], "staff_attested_sandbox")
                 self.assertEqual(trace["service_facts"][0]["order_id"], "RJT-307")
                 self.assertEqual(trace["service_facts"][0]["value"], "processing")
+                self.assertEqual(saved["sources"][1]["body"], trace["service_facts"][0]["text"])
+                self.assertTrue(saved["sources"][1]["provenance"].startswith("Relay Store SQLite · RJT-307"))
                 self.assertEqual(provider.requests, ["interpret", "compose"])
                 changed = dict(submission, body="Can you check my delivery today?")
                 self.assertEqual(client.post(address, json=changed, headers=headers).status_code, 409)
@@ -136,6 +138,77 @@ class RelayP1Test(unittest.TestCase):
                     self.assertEqual(stop_reason("We have not received the return.", [customer], facts, route=route),
                                      "unsupported_reverse_status")
 
+    def test_return_records_distinguish_carrier_delivery_warehouse_and_postage(self):
+        with TemporaryDirectory() as tmp:
+            store = RelayStore(Path(tmp) / "store.sqlite3")
+            old_order = store["RJT-313"]
+            store.install_return_demo()
+            store.install_return_demo()
+            self.assertEqual(store["RJT-313"], old_order)
+            self.assertEqual(store["RTN-320"]["returns"][0]["id"], "RA-R320")
+            question = "Has the warehouse received my return?"
+            carrier, route = serve(store["RTN-320"], [need("return_tracking", question)])
+            self.assertEqual((carrier[0]["value"], carrier[0]["record_ids"]), ("carrier_delivered", ["RE-320-2"]))
+            self.assertEqual(stop_reason("The warehouse has received your return.", [question], carrier, route=route),
+                             "unsupported_reverse_status")
+            self.assertEqual(stop_reason("仓库已收到退件。", [question], carrier, route=route),
+                             "unsupported_reverse_status")
+
+            order = store["RTN-321"]
+            customer = "浴巾退件收到了吗？这笔运费和退款到哪一步了？"
+            checked, route = serve(order, [need(kind, customer, item="浴巾") for kind in
+                                           ("return_tracking", "return_postage", "refund_status")])
+            self.assertEqual([f["value"] for f in checked], ["warehouse_received", "postage_posted", "processing"])
+            self.assertTrue(all(f["line_id"] == 1 and f["return_id"] == "RA-R321" for f in checked))
+            self.assertEqual(route["route"], "direct")
+            self.assertIsNone(stop_reason("浴巾退件已入库，退货运费为 ¥9.5，¥62 退款处理中。",
+                                          [customer], checked, route=route, channel="email"))
+            self.assertEqual(stop_reason("The fee is ¥9.", [customer], checked), "unsupported_amount_or_date")
+            self.assertEqual(stop_reason("Your card has been charged ¥9.50.", [customer], checked),
+                             "unsupported_postage_debit")
+            self.assertEqual(stop_reason("账单上这笔费用是退货运费。", [customer], checked),
+                             "unsupported_postage_debit")
+            second, _ = serve(order, [need("refund_status", "保温杯退款呢？", item="保温杯")])
+            self.assertEqual((second[0]["value"], second[0]["record_ids"]), ("unknown", []))
+            conflicting, _ = serve(order, [need("return_tracking", "保温杯的 RA-R321 退件到了吗？", item="保温杯")])
+            self.assertEqual(conflicting[0]["value"], "select_item")
+            mismatched, _ = serve(order, [need("return_tracking", "请查 RA-R320 的退件。")])
+            self.assertEqual((mismatched[0]["value"], mismatched[0]["line_id"]), ("select_return", None))
+            driver = RelayPilotMail(FixtureProvider(), store, (), "test", sandbox_intake=True)
+            self.assertEqual(driver.resolve("Check return RA-777", "It's for order RTN-321")["id"], "RTN-321")
+
+            send_back, route = serve(store["RTN-322"], [need("return", "How can I send it back?", mode="request")])
+            self.assertEqual((route["route"], send_back[0]["value"]), ("direct", "return_authorized"))
+            self.assertIn("RTLBL322", send_back[0]["text_en"])
+            self.assertIn("store covers", send_back[0]["text_en"])
+            postage, _ = serve(store["RTN-322"], [need("return_postage", "Can I send it back for free?")])
+            self.assertEqual([f["value"] for f in postage], ["return_authorized", "postage_unverified"])
+
+    def test_return_review_persists_the_same_authorization_and_line(self):
+        with TemporaryDirectory() as tmp:
+            store = RelayStore(Path(tmp) / "store.sqlite3")
+            store.install_return_demo()
+            with closing(store.connect()) as db, db:
+                db.execute("""INSERT INTO store_return_authorizations VALUES
+                    ('RA-R399','RTN-320',1,'2026-12-09','self_post','customer',NULL)""")
+            order = store["RTN-320"]
+            check = "Please review whether return RA-R320 reached the warehouse."
+            facts, route = serve(order, [need("return_tracking", check, mode="request")])
+            self.assertEqual(route["intent"]["return_id"], "RA-R320")
+            self.assertEqual(staff_facts(order, route["intent"], None), facts)
+            unclear, route_without_ref = serve(order, [need("return_tracking", "Has my return arrived?")])
+            self.assertEqual((unclear[0]["value"], route_without_ref["route"]), ("select_return", "direct"))
+            with closing(store.connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                args = dict(session="test", operation="confirm", order_id="RTN-320", intent=route["intent"],
+                            revision=1, material=None, timestamp="2026-12-10T10:00:00Z")
+                receipt = store.register_check(db, **args)
+                self.assertEqual(store.register_check(db, **args), receipt)
+                self.assertEqual(receipt["return_id"], "RA-R320")
+                with self.assertRaises(KeyError):
+                    store.register_check(db, **{**args, "order_id": "RTN-322", "operation": "different"})
+                self.assertEqual(db.execute("SELECT count(*) FROM store_receipts").fetchone()[0], 1)
+
     def test_outbound_date_cannot_verify_return_receipt(self):
         finding=dict(code="unverified_contact_channel", quote="2026-12-08", severity="block")
         quality=dict(status="blocked", findings=[finding])
@@ -147,6 +220,18 @@ class RelayP1Test(unittest.TestCase):
         verified=quality_with_verified_dates(lambda *_: quality, run, None,
             "The outbound scan from 2026-12-08 is the last record.", True)
         self.assertEqual(verified["status"], "review_required")
+
+    def test_verified_return_scan_date_stays_bound_to_carrier_and_order(self):
+        date = "2026-12-08"
+        result = dict(status="blocked", findings=[dict(code="unverified_contact_channel", severity="block", quote=date)])
+        trace = dict(service_facts=[dict(key="delivery", tool="return_shipment_status",
+                       order_id="RTN-320", value="carrier_delivered", text=f"承运方记录显示退件于 {date} 送达。")])
+        run = SimpleNamespace(metadata={"relay_pilot": trace})
+        original = f"The carrier marked the return for order RTN-320 as delivered on {date}, but warehouse intake is unconfirmed."
+        self.assertEqual(quality_with_verified_dates(lambda *_: result, run, None, original, True)["status"],
+                         "review_required")
+        for wrong in (original.replace("RTN-320", "RTN-322"), f"The warehouse received your return on {date}."):
+            self.assertEqual(quality_with_verified_dates(lambda *_: result, run, None, wrong, True), result)
 
     def test_current_return_has_its_own_policy_and_precedes_secondary_service_issue(self):
         with TemporaryDirectory() as tmp:

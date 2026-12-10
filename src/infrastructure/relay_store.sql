@@ -56,6 +56,27 @@ CREATE TABLE IF NOT EXISTS store_refunds (
     status TEXT NOT NULL CHECK(status IN ('awaiting_return','processing','completed')),
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS store_return_authorizations (
+    id TEXT PRIMARY KEY, order_id TEXT NOT NULL, line_id INTEGER NOT NULL,
+    authorized_on TEXT NOT NULL,
+    method TEXT NOT NULL CHECK(method IN ('prepaid_label','self_post')),
+    postage_payer TEXT NOT NULL CHECK(postage_payer IN ('store','customer')),
+    label_reference TEXT CHECK(label_reference IS NULL OR length(trim(label_reference)) > 0),
+    CHECK(method = 'self_post' OR label_reference IS NOT NULL),
+    FOREIGN KEY(order_id, line_id) REFERENCES store_order_items(order_id, line_id)
+);
+CREATE INDEX IF NOT EXISTS store_order_returns ON store_return_authorizations(order_id, line_id);
+CREATE TABLE IF NOT EXISTS store_return_events (
+    id TEXT PRIMARY KEY, return_id TEXT NOT NULL REFERENCES store_return_authorizations(id),
+    status TEXT NOT NULL CHECK(status IN ('carrier_accepted','carrier_delivered','warehouse_received')),
+    occurred_on TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS store_return_scan ON store_return_events(return_id, occurred_on);
+CREATE TABLE IF NOT EXISTS store_return_postage (
+    id TEXT PRIMARY KEY, return_id TEXT NOT NULL REFERENCES store_return_authorizations(id),
+    amount_cents INTEGER NOT NULL CHECK(amount_cents > 0), posted_on TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS store_return_postage_lookup ON store_return_postage(return_id);
 CREATE TABLE IF NOT EXISTS store_mail_intake (
     operation_id TEXT PRIMARY KEY, scope_sha256 TEXT NOT NULL
 );

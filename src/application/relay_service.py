@@ -8,7 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from src.application import p7_m2_service_facts as facts
 
 ServiceKind = Literal[
-    "delivery", "return_tracking", "missing", "return", "exchange", "refund_status", "refund_options", "refund_only",
+    "delivery", "return_tracking", "return_postage", "missing", "return", "exchange",
+    "refund_status", "refund_options", "refund_only",
     "inventory", "product", "order", "complaint", "human",
 ]
 REVIEW_NAMES = {
@@ -32,9 +33,11 @@ ITEM_TERMS = {
     "SHOE": ("shoe", "shoes", "trainer", "trainers", "sneaker", "sneakers"),
     "PANT": ("pants", "trousers"), "GLASS": ("container", "盒盖", "lid"),
     "HEAD": ("headphones", "earphones", "earbud", "earbuds"), "MUG": ("cup", "bottle", "tumbler", "mug"),
-    "TOWEL": ("towel", "towels"), "LAMP": ("lamp", "light"), "COFFEE": ("coffee machine",),
+    "TOWEL": ("towel", "towels", "毛巾"), "LAMP": ("lamp", "light"), "COFFEE": ("coffee machine",),
 }
 LINE_SCOPED = frozenset(("return", "exchange", "refund_only", "inventory", "product"))
+RETURN_SCOPED = frozenset(("return", "return_tracking", "return_postage", "refund_status"))
+RETURN_REFERENCE = re.compile(r"(?<![A-Za-z0-9-])RA-[A-Z0-9]+(?![A-Za-z0-9-])", re.I | re.ASCII)
 VARIANT_EN = {"黑色": "black", "蓝色": "blue", "标准款": "standard"}
 
 
@@ -139,9 +142,19 @@ def order_contents(order, *, packing=False, line=None):
                       zh_text, en_text, line=line, line_counts=counts)
 
 
-def refund(order):
+def refund(order, *, line=None, return_record=None):
     rows = order["refunds"]
+    if return_record:
+        rows = [row for row in rows if row.get("return_id") == return_record["id"]]
+    elif line and len(order["line_items"]) > 1:
+        return with_scope(order, "refund", "unknown", f"现有退款记录无法关联到{line['name']}这一订单行。",
+                          f"I couldn't verify a refund for the {english_name(line)} on this order.",
+                          line=line, record_ids=[])
     if not rows:
+        if return_record:
+            return with_scope(order, "refund", "unknown", "这笔退货暂时没有关联的退款记录。",
+                              "I couldn't find a refund linked to this return.", line=line,
+                              return_id=return_record["id"], record_ids=[])
         return with_scope(order, "refund", "unknown", "这笔订单暂时查不到退款记录。",
                           "I couldn't find a refund record for this order.", record_ids=[])
     zh_status = {"awaiting_return": "尚未发起，记录仍在等待退回商品",
@@ -151,13 +164,83 @@ def refund(order):
     zh, en = [], []
     for row in rows:
         amount = f"¥{row['amount_cents']/100:.2f}"
-        zh.append(f"{amount} 的退款{zh_status[row['status']]}，更新于 {row['updated_at']}。")
-        en.append(f"The {amount} refund {en_status[row['status']]}.")
-    zh.append("这条记录无法核实退件签收或支付渠道实际到账。")
-    en.append("The refund record cannot verify return delivery or when funds appear in your account.")
+        item_zh = f"{line['name']}退货的 " if return_record else ""
+        item_en = f" for the {english_name(line)} return" if return_record else ""
+        zh.append(f"{item_zh}{amount} 的退款{zh_status[row['status']]}，更新于 {row['updated_at']}。")
+        en.append(f"The {amount} refund{item_en} {en_status[row['status']]}.")
+    unknown = ["bank_credit", "payment_channel"]
+    if return_record:
+        zh.append("退款记录无法核实款项实际到账。")
+        en.append("The refund record cannot verify a bank deposit.")
+    else:
+        zh.append("这条记录无法核实退件签收或支付渠道实际到账。")
+        en.append("The refund record cannot verify return delivery or when funds appear in your account.")
+        unknown.extend(("new_charge", "reverse_receipt"))
     return with_scope(order, "refund", rows[0]["status"] if len(rows) == 1 else "multiple",
-                      " ".join(zh), " ".join(en), record_ids=[r["id"] for r in rows],
-                      unverified=["bank_credit", "payment_channel", "new_charge", "reverse_receipt"])
+                      " ".join(zh), " ".join(en), line=line if return_record else None,
+                      return_id=return_record["id"] if return_record else None,
+                      record_ids=[r["id"] for r in rows], unverified=unknown)
+
+
+def return_tracking(order, line, record):
+    if not record or not record["events"]:
+        zh = ("该退货已获批准，目前没有可核实的退件物流或仓库收件记录。"
+              if record else "目前没有能核实退回包裹是否已收件的记录。")
+        en = ("The return is authorized. There is no verified return scan or warehouse intake yet."
+              if record else "The available records cannot confirm whether we received the return.")
+        return with_scope(order, "delivery", "return_unverified", zh, en, line=line,
+                          tool="return_shipment_status", reverse_scan="unverified",
+                          return_id=record["id"] if record else None, unverified=["reverse_receipt"])
+    events = record["events"]
+    intake = next((event for event in events if event["status"] == "warehouse_received"), None)
+    # Warehouse intake remains separate even when the carrier has a later scan.
+    event = intake or events[0]
+    stamp = event["occurred_on"]
+    zh, en = {
+        "warehouse_received": (f"仓库收件记录显示，{line['name']}的退件于 {stamp} 已登记入库。",
+                               f"Warehouse intake on {stamp} confirms receipt of the {english_name(line)} return."),
+        "carrier_delivered": (f"承运方记录显示退件于 {stamp} 送达。目前没有已核实的仓库收件记录。",
+                              f"The carrier marked the return delivered on {stamp}. Warehouse intake is still unconfirmed."),
+        "carrier_accepted": (f"承运方于 {stamp} 揽收退件，目前没有已核实的仓库收件记录。",
+                             f"The carrier accepted the return on {stamp}. Warehouse intake is still unconfirmed."),
+    }[event["status"]]
+    return with_scope(order, "delivery", event["status"], zh, en, line=line, tool="return_shipment_status",
+                      as_of=stamp, return_id=record["id"], record_ids=[event["id"]],
+                      unverified=[] if intake else ["reverse_receipt"])
+
+
+def return_authorization(order, line, record):
+    reference = record["label_reference"]
+    prepaid = record["method"] == "prepaid_label"
+    zh, en = ("可用现有的预付面单寄回。", "Use the existing prepaid return label.") if prepaid else (
+        "该退货允许自行寄回。", "This return is authorized for self-posting.")
+    if prepaid:
+        zh += f"面单编号为 {reference}。"
+        en += f" The label reference is {reference}."
+    payer = record["postage_payer"]
+    zh += "退货运费由商家承担。" if payer == "store" else "退货运费由买家承担。"
+    en += " The store covers return postage." if payer == "store" else " The customer pays return postage."
+    return with_scope(order, "policy", "return_authorized", zh, en, line=line, tool="get_return_authorization",
+                      as_of=record["authorized_on"], record_ids=[record["id"]], return_id=record["id"],
+                      unverified=["return_address", "extension"])
+
+
+def return_postage(order, line, record):
+    charges = record["postage"] if record else []
+    responsibility = {"store": ("运费由商家承担。", "The store covers the return postage."),
+                      "customer": ("运费由买家承担。", "The customer pays the return postage.")}
+    zh_payer, en_payer = responsibility[record["postage_payer"]] if record else ("", "")
+    if not charges:
+        zh, en = ("没有这笔退货的商家运费入账记录。", "There is no store-side postage charge recorded for this return.")
+        return with_scope(order, "refund", "postage_unverified", zh_payer + zh, f"{en_payer} {en}".strip(),
+                          line=line, tool="get_return_postage",
+                          return_id=record["id"] if record else None, unverified=["new_charge", "bank_debit"])
+    amounts = [f"¥{row['amount_cents']/100:.2f}" for row in charges]
+    return with_scope(order, "refund", "postage_posted",
+                      f"退货费用记录列明的寄回运费：{'、'.join(amounts)}。{zh_payer}",
+                      f"Store records show return postage of {', '.join(amounts)}. {en_payer}".strip(), line=line,
+                      tool="get_return_postage", return_id=record["id"], record_ids=[row["id"] for row in charges],
+                      as_of=charges[0]["posted_on"], unverified=["bank_debit", "other_charges"])
 
 
 def policy(order, line, kind):
@@ -234,16 +317,20 @@ def selected_line_fact(order, separate):
                       f"This order contains {en}. Which item should I check?")
 
 
-def tools_for(order, kind, line, variants, *, material=None):
+def tools_for(order, kind, line, variants, *, material=None, return_record=None):
     if kind == "delivery":
         return [delivery(order)]
     if kind == "return_tracking":
-        reverse = with_scope(order, "delivery", "return_unverified", "目前没有能核实退回包裹是否已收件的记录。",
-                             "The available records cannot confirm whether we received the return.",
-                             tool="return_shipment_status", reverse_scan="unverified", unverified=["reverse_receipt"])
-        return [reverse, delivery(order)] if any(s["status"] == "pickup" for s in order["shipments"]) else [reverse]
+        reverse = return_tracking(order, line, return_record)
+        return [reverse, delivery(order)] if not return_record and any(
+            s["status"] == "pickup" for s in order["shipments"]) else [reverse]
+    if kind == "return_postage":
+        charge = return_postage(order, line, return_record)
+        if return_record and not return_record["events"]:
+            return [return_authorization(order, line, return_record), charge]
+        return [charge]
     if kind in ("refund_status", "refund_options"):
-        checked = [refund(order)]
+        checked = [refund(order, line=line, return_record=return_record)]
         if kind == "refund_options" and order["status"] == "cancelled":
             checked.insert(0, delivery(order))
         return checked
@@ -259,6 +346,10 @@ def tools_for(order, kind, line, variants, *, material=None):
                            "The available policy doesn't say whether a refund without a return applies here.",
                            line=line)]
     if kind in ("return", "exchange"):
+        if return_record and kind == "return":
+            # An in-flight or received return does not need fresh sending instructions.
+            return [return_tracking(order, line, return_record) if return_record["events"] else
+                    return_authorization(order, line, return_record)]
         checked = policy(order, line, kind)
         if material and material["status"] == "received":
             checked["text"] += "已收到这笔订单的照片，照片内容仍待核。"
@@ -287,9 +378,33 @@ def serve(order, needs, *, material=None, unavailable=False, human_requested=Fal
         service_complaint = need.kind == "complaint" and any(
             need.quote in q or q in need.quote for q in service_complaint_quotes)
         separate_item = need.separate and need.kind != "human" and not service_complaint
-        if separate_item or (need.kind in LINE_SCOPED and not line):
+        records = order.get("returns", []) if need.kind in RETURN_SCOPED else []
+        if separate_item or (not line and (need.kind in LINE_SCOPED or (records and need.item))):
             findings.append(selected_line_fact(order, separate_item))
             continue
+        scoped = [row for row in records if not line or row["line_id"] == line["line_id"]]
+        current = current_text or need.quote
+        references = {ref.upper() for ref in RETURN_REFERENCE.findall(current)} if need.kind in RETURN_SCOPED else set()
+        matched = [row for row in records if re.search(
+            rf"(?<![A-Za-z0-9-]){re.escape(row['id'])}(?![A-Za-z0-9-])", current, re.I)]
+        if references - {row["id"].upper() for row in matched}:
+            findings.append(with_scope(order, "order", "select_return",
+                "这笔订单没有与该退货编号相符的记录，请核对退货编号。",
+                "I couldn't match that return reference to this order. Which return reference should I check?", line=line))
+            continue
+        prior = edited.get("return_id") if edited and edited.get("service_kind") == need.kind else None
+        selected = matched or [row for row in scoped if row["id"] == prior] or scoped
+        if any(row not in scoped for row in matched):
+            findings.append(selected_line_fact(order, False))
+            continue
+        if len(selected) > 1:
+            findings.append(with_scope(order, "order", "select_return",
+                "这笔订单有多条退货记录，需要确认您问的是哪个退货编号。",
+                "This order has more than one return. Which return reference should I check?", line=line))
+            continue
+        return_record = selected[0] if selected else None
+        if return_record and not line:
+            line = next(item for item in order["line_items"] if item["line_id"] == return_record["line_id"])
         edit_matches = bool(edited and edited.get("edited") and line and
                             edited.get("line_id") == line["line_id"] and edited.get("service_kind") == need.kind)
         if edit_matches:
@@ -311,18 +426,21 @@ def serve(order, needs, *, material=None, unavailable=False, human_requested=Fal
                 if any(re.search(rf"(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])", need.quote, re.I)
                        for name in (row["variant"], VARIANT_EN.get(row["variant"], row["variant"])))
             ]
-        checked = tools_for(order, need.kind, line, variants, material=material)
+        checked = tools_for(order, need.kind, line, variants, material=material, return_record=return_record)
         findings.extend(checked)
         if need.kind not in REVIEW_NAMES:
+            continue
+        if return_record and need.kind == "return":
             continue
         blocked = any(f["value"] in ("closed", "unknown_policy", "outside_window") for f in checked)
         if (need.review_needed or blocked or need.mode == "request"
                 or need.kind in ("missing", "complaint") and need.mode == "problem"):
-            offers.append((need, line, edit_matches))
+            offers.append((need, line, edit_matches, return_record["id"] if return_record else None))
 
     if route["route"] == "human":
         return findings, route
-    unique = {(n.kind, line["line_id"] if line else None): (n, line, changed) for n, line, changed in offers}
+    unique = {(need.kind, line["line_id"] if line else None, return_id): (need, line, changed, return_id)
+              for need, line, changed, return_id in offers}
     offers = list(unique.values())
     if len(offers) > 1:
         explicit = [offer for offer in offers if offer[0].mode == "request"]
@@ -330,11 +448,13 @@ def serve(order, needs, *, material=None, unavailable=False, human_requested=Fal
             # A reported service issue can explain the requested operation without becoming a second operation.
             offers = explicit
     if len(offers) == 1:
-        need, line, edit_matches = offers[0]
+        need, line, edit_matches, return_id = offers[0]
         route.update(route="confirm", intent=dict(
             goal=REVIEW_NAMES[need.kind], service_kind=need.kind, line_id=line["line_id"] if line else None,
             size=need.variants[0] if len(need.variants) == 1 else "",
             condition=need.condition, edited=edit_matches))
+        if return_id:
+            route["intent"]["return_id"] = return_id
     elif findings:
         route["route"] = "direct"
     unique_facts = {(f["key"], f["text"], f["line_id"]): f for f in findings}
@@ -351,4 +471,11 @@ def staff_facts(order, intent, material):
     size = intent.get("size")
     if kind == "complaint":
         return [order_contents(order, packing=True, line=line)] if line else []
-    return tools_for(order, kind, line, [size] if size else [], material=material)
+    records = [row for row in order.get("returns", []) if line and row["line_id"] == line["line_id"]]
+    if intent.get("return_id"):
+        records = [row for row in records if row["id"] == intent["return_id"]]
+    if kind in RETURN_SCOPED and len(records) > 1:
+        return [with_scope(order, "order", "select_return", "同一商品有多条退货记录，仍需核对具体退货编号。",
+                           "This item has more than one return. The return reference still needs checking.", line=line)]
+    return tools_for(order, kind, line, [size] if size else [], material=material,
+                     return_record=records[0] if kind in RETURN_SCOPED and records else None)

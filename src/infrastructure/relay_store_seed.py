@@ -137,8 +137,35 @@ def seed(db):
                LOCATIONS[index % len(LOCATIONS)][0], status, 10+index % 27,
                6+index % 25 if status == "delivered" else None, int(status != "cancelled"))
         add_order(row, f"C{2+index % 11:03}")
-    db.executemany("INSERT INTO store_refunds VALUES (?,?,?,?,?)", (
+    db.executemany("""INSERT INTO store_refunds (id,order_id,amount_cents,status,updated_at)
+        VALUES (?,?,?,?,?)""", (
         ("RF-441","REF-4401",6200,"processing","2026-12-08"),
         ("RF-442","REF-4402",19900,"completed","2026-12-07"),
         ("RF-443","RJT-313",13500,"awaiting_return","2026-12-09"),
     ))
+
+
+def seed_return_demo(db):
+    """Known records from separate simulated orders, expressed independently of customer messages."""
+    orders = (("RTN-320", "跑鞋退货"), ("RTN-321", "毛巾与保温杯订单"), ("RTN-322", "收纳袋退货"))
+    db.executemany("INSERT INTO store_orders VALUES (?,?,'WEB',?,'delivered',?,?,1)",
+                   [(order, DEMO_CUSTOMER, label, day(16), day(12)) for order, label in orders])
+    for order, line, sku in (("RTN-320", 1, "SHOE-02"), ("RTN-321", 1, "TOWEL-02"),
+                             ("RTN-321", 2, "MUG-01"), ("RTN-322", 1, "CASE-01")):
+        db.execute("""INSERT INTO store_order_items SELECT ?,?,id,1,price_cents
+            FROM store_skus WHERE id=?""", (order, line, sku))
+    db.executemany("INSERT INTO store_return_authorizations VALUES (?,?,1,?,?,?,?)", (
+        ("RA-R320", "RTN-320", day(6), "self_post", "customer", None),
+        ("RA-R321", "RTN-321", day(8), "self_post", "customer", None),
+        ("RA-R322", "RTN-322", day(2), "prepaid_label", "store", "RTLBL322"),
+    ))
+    db.executemany("INSERT INTO store_return_events VALUES (?,?,?,?)", (
+        ("RE-320-1", "RA-R320", "carrier_accepted", day(4)),
+        ("RE-320-2", "RA-R320", "carrier_delivered", day(1)),
+        ("RE-321-1", "RA-R321", "carrier_accepted", day(5)),
+        ("RE-321-2", "RA-R321", "carrier_delivered", day(3)),
+        ("RE-321-3", "RA-R321", "warehouse_received", day(2)),
+    ))
+    db.execute("INSERT INTO store_return_postage VALUES ('POST-321','RA-R321',950,?)", (day(2),))
+    db.execute("""INSERT INTO store_refunds (id,order_id,amount_cents,status,updated_at,return_id)
+        VALUES ('RF-321','RTN-321',6200,'processing',?,'RA-R321')""", (day(1),))

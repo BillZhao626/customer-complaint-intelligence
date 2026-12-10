@@ -148,11 +148,18 @@ def quality_with_verified_dates(inherited, run, data, reply, accepted):
     if not trace or not reply:
         return result
     dates = {}
+    return_orders = {}
     for fact in trace["service_facts"]:
         if fact["key"] not in ("refund", "delivery"):
             continue
+        if fact.get("tool") == "return_shipment_status":
+            scope = "warehouse_intake" if fact["value"] == "warehouse_received" else "return_carrier"
+        else:
+            scope = fact["key"]
         for stamp in intelligence.DATE.findall(fact["text"]):
-            dates.setdefault(stamp, set()).add(fact["key"])
+            dates.setdefault(stamp, set()).add(scope)
+            if scope == "return_carrier" and fact.get("order_id"):
+                return_orders.setdefault(stamp, set()).add(fact["order_id"])
     excluded = []
     uncertain_notification = []
     notification_unverified = any("shipping_notification" in fact.get("unverified", [])
@@ -172,6 +179,15 @@ def quality_with_verified_dates(inherited, run, data, reply, accepted):
             phrases.append(r"更新(?:时间|日期)?(?:是|为|于)?|updated (?:on|at)")
         if "delivery" in dates[quote]:
             phrases.append(r"(?:发运|出库)物流记录[（(]|outbound scan(?: [(]| from | on |,? dated )")
+        if "return_carrier" in dates[quote]:
+            order_ids = "|".join(re.escape(order) for order in sorted(return_orders.get(quote, ())))
+            order = rf"(?: for order (?:{order_ids}))?" if order_ids else ""
+            phrases.append(r"承运方(?:于|记录显示退件于)|"
+                           rf"carrier (?:marked (?:the|your) return{order} (?:as )?delivered"
+                           rf"|accepted (?:the|your) return{order}) on")
+        if "warehouse_intake" in dates[quote]:
+            phrases.append(r"仓库收件记录显示[^。！？;；\n]{0,20}的退件于|"
+                           r"warehouse (?:intake on|(?:received|checked in) (?:the|your) return on)")
         context = rf"(?:{'|'.join(phrases)})\s*{re.escape(quote)}"
         hits = re.findall(context, reply, re.I)
         if hits and len(hits)==reply.count(quote):
@@ -214,7 +230,8 @@ class RelayPilotMail:
             raise PermissionError("Sandbox mail requires short, de-identified fixture input")
 
     def resolve(self, subject, body, selected=None):
-        references = {value.upper() for value in ORDER_REFERENCE.findall(subject+"\n"+body)}
+        references = {value.upper() for value in ORDER_REFERENCE.findall(subject+"\n"+body)
+                      if not relay_service.RETURN_REFERENCE.fullmatch(value)}
         if selected is not None and selected not in self.orders:
             raise PermissionError("Order selection is outside this mailbox")
         if selected:

@@ -1,5 +1,6 @@
 """Customer interpretation and bounded reply generation for Relay Store."""
 
+from decimal import Decimal
 import json
 import re
 from typing import Literal
@@ -9,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from src.application.product_quality import dangerous_instruction, visible
 from src.application.relay_service import Need, REVIEW_EN, english_name
 
-BUILD = "relay-p1-service-14"
+BUILD = "relay-p1-service-16"
 Polarity = Literal["positive", "negative", "neutral", "mixed", "unknown"]
 SOURCES = {
     "product": "product issue", "shipping": "delivery/logistics issue", "after_sales": "refund/exchange process issue",
@@ -47,7 +48,8 @@ REWRITE_GUIDANCE = {
     "unsupported_eligibility": "State that eligibility is pending. Offer only the displayed way to request a review.",
     "unsupported_return_method": "Explain the return review window and leave the method, postage and address unconfirmed.",
     "unsupported_order_entry": "Report the inventory record. Checkout and future restock have not been verified.",
-    "unsupported_reverse_status": "Report the last recorded scan. Whether the parcel was returned is unknown.",
+    "unsupported_reverse_status": "Report the last recorded scan. State warehouse receipt only with an intake record.",
+    "unsupported_postage_debit": "Report the store's return postage record. Do not identify an unverified bank statement entry.",
     "repeated_order_request": "The order is already linked. Remove the request for its number and answer with the facts available.",
     "unsupported_followup": "Provide the verified answer and the material unknown. End there. Omit requests, referrals and future promises.",
 }
@@ -91,9 +93,12 @@ variant for an elliptical follow-up about the same query. A customer can change 
 declined. "I want to return, not exchange" activates return only. If they want stock before deciding whether to exchange,
 check inventory only unless they separately ask about exchange eligibility. A service issue motivating a return still gets a
 management issue; it is a separate complaint need only when the customer wants it reviewed separately.
-delivery = outbound carrier status, return_tracking = whether a parcel reached us on the way back,\nmissing = package contents or a short shipment, refund_status = a refund already
+delivery = outbound carrier status, return_tracking = whether a parcel reached us on the way back.
+return_postage = who pays return shipping or a reported return charge. Retain return_postage and refund_status
+if the customer asks about both a charge and the refund's progress. missing = package contents or a short shipment, refund_status = a refund already
 underway, refund_options = asking about a refund on an order before an application (e.g. after cancellation). If the explicit
-question is about sending an item back, use return for that return request. refund_only = explicitly asks to keep the item and
+question is about what method to use to send an item back, use return for that question.
+refund_only = explicitly asks to keep the item and
 get money back without returning it. return/exchange = ask or request the corresponding
 service, inventory = stock (use exact variants), product = specifications/care, order = purchased items, complaint = report
 about service or product that the customer wants looked into, human = asks for a person. Thanks alone needs no tool.
@@ -212,6 +217,15 @@ def service_boundaries(facts, route, channel):
         elif fact["value"] in ("pickup", "return_unverified"):
             boundaries.append(dict(question="parcel", decision="current possession unknown",
                 verified_state=fact["value"], required_distinction="A scan is a last observation, not a return or pickup outcome."))
+        elif fact.get("tool") == "return_shipment_status":
+            boundaries.append(dict(question="return", verified_state=fact["value"],
+                required_distinction="Only a warehouse intake record establishes warehouse receipt."))
+        elif fact.get("tool") == "get_return_postage":
+            boundaries.append(dict(question="return postage", verified_state=fact["value"],
+                required_distinction="A store postage entry identifies its own charge. Do not identify a customer's bank statement entry from that record alone."))
+        elif fact.get("tool") == "get_return_authorization":
+            boundaries.append(dict(question="return method", verified_state=fact["value"],
+                required_distinction="Give the verified method and payer if the customer asks how to return without paying."))
         elif fact["key"] == "inventory" and fact.get("variant"):
             boundaries.append(dict(question="inventory", variant=fact["variant"], verified_state=fact["value"],
                 required_distinction="Stock and checkout access are separate."))
@@ -231,6 +245,8 @@ def clarification_for(facts, route):
         return "identify_separate_item"
     if any(f["value"] == "select_item" for f in facts):
         return "select_order_line"
+    if any(f["value"] == "select_return" for f in facts):
+        return "identify_return"
     if any(f["value"] == "needs_variant" for f in facts):
         return "identify_variant"
     return None
@@ -293,6 +309,10 @@ def asserts_capability(text, pattern):
     return False
 
 
+def amounts(text):
+    return {(token[0].replace("￥", "¥"), Decimal(token[1:].strip())) for token in MONEY.findall(text)}
+
+
 def stop_reason(reply, turns, facts, *, route=None, channel="chat"):
     if not reply.strip() or len(reply) > 2400:
         return "empty_or_overlong"
@@ -320,8 +340,17 @@ def stop_reason(reply, turns, facts, *, route=None, channel="chat"):
     if "reverse_receipt" in unknown and asserts_capability(reply,
             r"(?:还|仍|并)?(?:没|没有|未)(?:被)?退回|(?:it|the parcel) (?:hasn.t|has not) (?:gone|been sent) back|"
             r"(?:it|the parcel) (?:is|must be) still (?:there|at the pickup point)|"
-            r"(?:we|the store) (?:have received|received|haven.t received|have not received) (?:your|the) return"):
+            r"(?:we|the store|the warehouse) (?:have received|has received|received|haven.t received|"
+            r"hasn.t received|have not received|has not received) (?:your|the) return|"
+            r"(?:商家|仓库|我们)(?:已经|已|还未|未|尚未)(?:收到了?|签收|入库).{0,8}(?:退件|退回|寄回)|"
+            r"(?:退件|退回的包裹)(?:已经|已|还未|未|尚未)(?:入库|由仓库签收)"):
         return "unsupported_reverse_status"
+    if "bank_debit" in unknown and asserts_capability(reply,
+            r"(?:已经|已)(?:从|在)(?:您的?|你(?:的)?)?(?:银行卡|信用卡|账户)[^。！？;；\n]{0,12}(?:扣除|扣款)|"
+            r"账单(?:上|里|里的)[^。！？;；\n，,]{0,16}(?:费用|扣款|款项|这笔|那笔)(?:就是|是)退货运费|"
+            r"(?:your (?:card|bank account) (?:was|has been) (?:charged|debited)|"
+            r"(?:we|the store) (?:have )?(?:charged|debited) your (?:card|bank account))"):
+        return "unsupported_postage_debit"
     if route and route.get("bound_order") and not any(f["value"] in ("separate_item", "select_item") for f in facts):
         if re.search(r"(?:请|麻烦|方便).{0,18}(?:提供|告诉|回复|发一下).{0,12}(?:订单号|订单编号)"
                      r"|\b(?:please|could you|can you)\s+(?:reply with|share|send|provide|confirm)\b.{0,45}\b"
@@ -339,8 +368,8 @@ def stop_reason(reply, turns, facts, *, route=None, channel="chat"):
                 rf"(?<![A-Za-z0-9]){re.escape(size)}(?![A-Za-z0-9])\s*(?:有货|可以换到|in stock)", reply, re.I):
             if not re.search(rf"(?:未知|无法确认|不能确认|不确定|是否|能否|如果).{{0,12}}{re.escape(size)}", reply, re.I):
                 return "unsupported_availability"
-    supplied = "\n".join(turns + [f["text"] for f in facts]).replace("￥", "¥").replace(" ", "")
-    if any(token.replace("￥", "¥").replace(" ", "") not in supplied for token in MONEY.findall(reply)+DATE.findall(reply)):
+    supplied = "\n".join(turns + [f["text"] for f in facts])
+    if not set(DATE.findall(reply)).issubset(DATE.findall(supplied)) or not amounts(reply).issubset(amounts(supplied)):
         return "unsupported_amount_or_date"
     return None
 
