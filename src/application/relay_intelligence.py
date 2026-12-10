@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from src.application.product_quality import dangerous_instruction, visible
 from src.application.relay_service import Need, REVIEW_EN, english_name
 
-BUILD = "relay-p1-service-11"
+BUILD = "relay-p1-service-14"
 Polarity = Literal["positive", "negative", "neutral", "mixed", "unknown"]
 SOURCES = {
     "product": "product issue", "shipping": "delivery/logistics issue", "after_sales": "refund/exchange process issue",
@@ -47,6 +47,9 @@ REWRITE_GUIDANCE = {
     "unsupported_eligibility": "State that eligibility is pending. Offer only the displayed way to request a review.",
     "unsupported_return_method": "Explain the return review window and leave the method, postage and address unconfirmed.",
     "unsupported_order_entry": "Report the inventory record. Checkout and future restock have not been verified.",
+    "unsupported_reverse_status": "Report the last recorded scan. Whether the parcel was returned is unknown.",
+    "repeated_order_request": "The order is already linked. Remove the request for its number and answer with the facts available.",
+    "unsupported_followup": "Provide the verified answer and the material unknown. End there. Omit requests, referrals and future promises.",
 }
 
 
@@ -198,6 +201,41 @@ def response_path(route, channel):
                 control=None, review_type=None, review_type_zh=None)
 
 
+# Preserve distinctions that affect what an answer can promise. These fields are derived from the same
+# checked records and current product capabilities received by the equal-facts control.
+def service_boundaries(facts, route, channel):
+    boundaries = []
+    for fact in facts:
+        if fact["key"] == "eligibility":
+            boundaries.append(dict(question=fact.get("policy_action"), decision="pending",
+                verified_state=fact["value"], required_distinction="A review window never confirms eligibility."))
+        elif fact["value"] in ("pickup", "return_unverified"):
+            boundaries.append(dict(question="parcel", decision="current possession unknown",
+                verified_state=fact["value"], required_distinction="A scan is a last observation, not a return or pickup outcome."))
+        elif fact["key"] == "inventory" and fact.get("variant"):
+            boundaries.append(dict(question="inventory", variant=fact["variant"], verified_state=fact["value"],
+                required_distinction="Stock and checkout access are separate."))
+    if route.get("declared_unavailable"):
+        boundaries.append(dict(question="materials", required_distinction="Skip the photo request, not the eligibility check."))
+    if route.get("bound_order") and not any(f["value"] in ("separate_item", "select_item") for f in facts):
+        boundaries.append(dict(question="order", required_distinction="Identify no order again. Use the linked order."))
+    if channel == "email":
+        boundaries.append(dict(question="next step", required_distinction="A specific missing record can be named; no simulated controls."))
+    return boundaries
+
+
+def clarification_for(facts, route):
+    if route["route"] == "bind":
+        return "identify_order"
+    if any(f["value"] == "separate_item" for f in facts):
+        return "identify_separate_item"
+    if any(f["value"] == "select_item" for f in facts):
+        return "select_order_line"
+    if any(f["value"] == "needs_variant" for f in facts):
+        return "identify_variant"
+    return None
+
+
 def compose(provider, identity, turns, facts, phase, *, route, locale, channel,
             direct=False, subject=None, plan=None, staff_replies=(), rewrite=None):
     evidence = [dict(key=f["key"], text=f.get("text_en") or f["text"] if locale == "en" else f["text"],
@@ -208,6 +246,7 @@ def compose(provider, identity, turns, facts, phase, *, route, locale, channel,
     payload = dict(customer_messages=active_turns, subject=subject, channel=channel, language=locale,
                    bound_order=route.get("bound_order"), store_facts=evidence,
                    available_path=response_path(route, channel))
+    payload["available_path"]["clarification"] = clarification_for(facts, route)
     if staff_replies and (direct or refers_to_reply):
         payload["earlier_reviewed_staff_replies"] = staff_replies
     if not direct and plan is not None:
@@ -217,10 +256,26 @@ def compose(provider, identity, turns, facts, phase, *, route, locale, channel,
             need["kind"] == intent.get("service_kind") else need
             for need in plan["needs"] if need["mode"] != "declined"
         ]
-        payload["photo_unavailable"] = route.get("declared_unavailable", False)
+        payload["service_boundaries"] = service_boundaries(facts, route, channel)
+        if intent.get("edited"):
+            # The free-text card edit is stored locally. Only already authorized text can travel upstream.
+            payload["current_customer_preference"] = {
+                "goal": intent.get("service_kind"),
+                "size": literal(intent.get("size"), None, turns),
+                "condition": literal(intent.get("condition"), None, turns),
+            }
     instruction, stage = REPLY, "direct" if direct else "compose"
+    if channel == "email" and not payload["available_path"]["clarification"]:
+        instruction += ("\nThe order context carries the facts this channel can use. No clarification is needed at this point. "
+                        "After the answer, stop. No generic reply invitation, customer homework, evidence request or follow-up promise. "
+                        "If a verified record is missing, say exactly what it does not establish. For a refund, avoid wording that "
+                        "suggests a physical return has reached us when its return scan cannot be verified.")
+    if not direct:
+        instruction += ("\nUse the relevant service boundary for the first sentence. If the customer asks two things, answer each "
+                        "in order. When the eligibility decision is pending, start with what can be checked or what the window records. "
+                        "Do not start with 'yes', '可以退' or '可以换'. Cover a limit only if it affects the current answer.")
     if rewrite:
-        instruction += "\n" + REWRITE_GUIDANCE[rewrite]
+        instruction += "\nCorrection for the rejected draft: " + REWRITE_GUIDANCE[rewrite]
         stage = "rephrase"
         identity += ":rephrase"
     return provider.invoke(identity+":reply", stage,
@@ -247,12 +302,29 @@ def stop_reason(reply, turns, facts, *, route=None, channel="chat"):
         return "unsupported_notification"
     if ENTRY.search(reply):
         return "invented_channel"
+    if channel == "email" and route and not clarification_for(facts, route):
+        if re.search(r"\b(?:please|could you)\s+(?:reply|provide|share|send|tell|check)\b"
+                     r"|\bif (?:you can|you.d like|you would like)\b.{0,70}\b(?:reply|share|tell me|let me know)\b"
+                     r"|(?:麻烦|请|需要您|可以回信).{0,12}(?:回复|回信|再提供|补充|告知|提供|核对)"
+                     r"|(?:reply|share).{0,45}(?:so|and) (?:I|we|a support colleague) can (?:check|look|note|verify)",
+                     reply, re.I):
+            return "unsupported_followup"
     if channel == "email" and re.search(r"(?:点击|点按).{0,15}(?:核查|登记|选择)|click.{0,25}(?:below|confirm|button)", reply, re.I):
         return "invented_channel"
-    if any(f["key"] == "eligibility" and f["value"] != "within_window" for f in facts) and asserts_capability(
+    if any(f["key"] == "eligibility" and (f["value"] != "within_window"
+            or "eligibility_decision" in f.get("unverified", [])) for f in facts) and asserts_capability(
             reply, r"可以(?:直接)?(?:退货|退|换货)(?=[，,。.!！\s]|$)|\byou can (?:return|exchange) (?:it|the item|this)\b"):
         return "unsupported_eligibility"
     unknown = {value for fact in facts for value in fact.get("unverified", [])}
+    if "reverse_receipt" in unknown and asserts_capability(reply,
+            r"(?:还|仍|并)?(?:没|没有|未)(?:被)?退回|(?:it|the parcel) (?:hasn.t|has not) (?:gone|been sent) back|"
+            r"(?:it|the parcel) (?:is|must be) still (?:there|at the pickup point)|(?:we|the store) (?:have received|received) the return"):
+        return "unsupported_reverse_status"
+    if route and route.get("bound_order") and not any(f["value"] in ("separate_item", "select_item") for f in facts):
+        if re.search(r"(?:请|麻烦|方便).{0,18}(?:提供|告诉|回复|发一下).{0,12}(?:订单号|订单编号)"
+                     r"|\b(?:please|could you|can you)\s+(?:reply with|share|send|provide|confirm)\b.{0,45}\b"
+                     r"(?:order number|order reference|order ID)\b", reply, re.I):
+            return "repeated_order_request"
     if "return_method" in unknown and asserts_capability(reply,
             r"(?:可以|请直接|请把.{0,18})(?:邮寄|寄回|寄到)|\b(?:you (?:can|may|should)(?: still)?|please)\s+(?:(?:mail|post)\b|(?:send|ship|return)\b.{0,60}(?:back|by post|by mail|to us))"):
         return "unsupported_return_method"

@@ -102,7 +102,8 @@ def delivery(order):
             zh = f"最近的出库物流记录（{scan['checked_at']}）：{zh}这条记录无法确认包裹目前是否仍在自提点或已经退回。"
             en = f"Latest outbound scan ({scan['checked_at']}): {en} The record cannot verify if it's still there or was sent back."
         return with_scope(order, "delivery", scan["status"], zh, en, as_of=scan["checked_at"],
-                          record_ids=[scan["id"]], reverse_scan="unverified")
+                          record_ids=[scan["id"]], reverse_scan="unverified",
+                          unverified=["reverse_receipt", "arrival_date", "shipping_notification"])
     if scans:
         status_rows = [descriptions.get(scan["status"], ("状态未知", "status unknown")) for scan in scans]
         return with_scope(order, "delivery", "multiple",
@@ -112,7 +113,8 @@ def delivery(order):
     en = {"processing": "The order is being prepared and has not shipped.",
           "cancelled": "The order record shows it was cancelled."}
     return with_scope(order, "delivery", order["status"], order["delivery"],
-                      en.get(order["status"], "There is no verified outbound scan."), record_ids=[])
+                      en.get(order["status"], "There is no verified outbound scan."), record_ids=[],
+                      unverified=["arrival_date", "shipping_notification"])
 
 
 def order_contents(order, *, packing=False, line=None):
@@ -153,7 +155,8 @@ def refund(order):
     zh.append("这条记录无法核实退件签收或支付渠道实际到账。")
     en.append("The refund record cannot verify return delivery or when funds appear in your account.")
     return with_scope(order, "refund", rows[0]["status"] if len(rows) == 1 else "multiple",
-                      " ".join(zh), " ".join(en), record_ids=[r["id"] for r in rows])
+                      " ".join(zh), " ".join(en), record_ids=[r["id"] for r in rows],
+                      unverified=["bank_credit", "payment_channel", "new_charge", "reverse_receipt"])
 
 
 def policy(order, line, kind):
@@ -184,12 +187,9 @@ def policy(order, line, kind):
         zh, en, state = (f"{name}仍在签收后 {days} 天的{action}核查期内。客服核对商品情况后确认处理结果。",
                          f"The {name_en} is within its {days}-day {action_en} review window, subject to an item check.",
                          "within_window")
-    unknown = []
+    unknown = ["eligibility_decision"]
     if kind == "return":
-        # The store policy snapshot contains review windows, not return method or fee terms.
-        unknown = ["return_method", "postage", "return_address"]
-        zh += "当前规则未注明寄回方式、地址或运费承担。"
-        en += " This policy does not specify a return method, address or who covers postage."
+        unknown.extend(["return_method", "postage", "return_address", "extension"])
     return with_scope(order, "eligibility", state, zh, en, line=line, policy_action=action_en,
                       policy_id=rule["id"] if rule else None, unverified=unknown)
 
@@ -240,7 +240,7 @@ def tools_for(order, kind, line, variants, *, material=None):
         reverse = with_scope(order, "delivery", "return_unverified", "目前没有能核实退回包裹是否已收件的记录。",
                              "The available records cannot confirm whether we received the return.",
                              tool="return_shipment_status")
-        return [reverse, delivery(order)] if order["shipments"] else [reverse]
+        return [reverse, delivery(order)] if any(s["status"] == "pickup" for s in order["shipments"]) else [reverse]
     if kind in ("refund_status", "refund_options"):
         checked = [refund(order)]
         if kind == "refund_options" and order["status"] == "cancelled":

@@ -146,11 +146,20 @@ def quality_with_verified_dates(inherited, run, data, reply, accepted):
             continue
         for stamp in intelligence.DATE.findall(fact["text"]):
             dates.setdefault(stamp, set()).add(fact["key"])
-    if not dates:
-        return result
-    excluded=[]
+    excluded = []
+    uncertain_notification = []
+    has_dispatch_record = any("shipping_notification" in fact.get("unverified", []) for fact in trace["service_facts"])
     for finding in result["findings"]:
-        quote=finding["quote"]
+        quote = finding["quote"]
+        if (has_dispatch_record and finding["code"] == "material_commitment" and
+                quote.casefold() == "will arrive" and len(re.findall(r"\bwill arrive\b", reply, re.I)) == 1):
+            # Verify an explicitly unconfirmed notice. The independently checked order record has no notice timing.
+            if re.search(r"\b(?:I can(?:not|'t)|we can(?:not|'t)) confirm[^.!?\n]{0,95}"
+                         r"(?:shipping email|shipping notice|dispatch notice)[^.!?\n]{0,35}"
+                         r"(?:or |and )?when (?:it|one|a shipping (?:notice|email)) will arrive\b", reply, re.I):
+                excluded.append(finding)
+                uncertain_notification.append(quote)
+                continue
         if finding["code"]!="unverified_contact_channel" or quote not in dates:
             continue
         phrases = []
@@ -166,7 +175,9 @@ def quality_with_verified_dates(inherited, run, data, reply, accepted):
         return result
     remaining=[item for item in result["findings"] if item not in excluded]
     status="blocked" if any(item["severity"]=="block" for item in remaining) else "review_required"
-    return dict(result,findings=remaining,status=status,verified_record_dates=[item["quote"] for item in excluded])
+    return dict(result, findings=remaining, status=status,
+                verified_record_dates=[item["quote"] for item in excluded if item["code"]=="unverified_contact_channel"],
+                screened_notice_uncertainty=uncertain_notification)
 
 
 ORDER_REFERENCE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2,5}-[0-9]{3,4}(?![A-Za-z0-9])", re.I | re.ASCII)

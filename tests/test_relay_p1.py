@@ -92,6 +92,26 @@ class RelayP1Test(unittest.TestCase):
         self.assertEqual(customer, ["Could you check my lamp?"])
         self.assertEqual(staff, ["The lamp has not shipped."])
 
+    def test_dispatch_uncertainty_does_not_mask_commitments(self):
+        order_fact = dict(key="delivery", text="The order is being prepared.",
+                          unverified=["shipping_notification"])
+        finding = dict(code="material_commitment", quote="will arrive", severity="block")
+        previous = dict(status="blocked", findings=[finding])
+        run = SimpleNamespace(metadata={"relay_pilot": {"service_facts": [order_fact]}})
+        uncertainty = "I can't confirm whether a shipping email was sent or when one will arrive."
+        self.assertEqual(quality_with_verified_dates(lambda *_: previous, run, None, uncertainty, True)["status"],
+                         "review_required")
+        self.assertEqual(quality_with_verified_dates(lambda *_: previous, run, None,
+                         uncertainty + " Your parcel will arrive tomorrow.", True), previous)
+
+    def test_scoped_email_avoids_collecting_unusable_details(self):
+        fact = dict(key="refund", value="unknown", text="No refund record.")
+        self.assertEqual(stop_reason("Please reply with the amount and I can check.", ["Could you check the charge?"],
+                             [fact], route={"route":"direct","bound_order":"RJT-314"}, channel="email"),
+                         "unsupported_followup")
+        self.assertIsNone(stop_reason("Could you provide the order reference?", ["Could you check the charge?"],
+                                    [], route={"route":"bind"}, channel="email"))
+
     def test_outbound_date_cannot_verify_return_receipt(self):
         finding=dict(code="unverified_contact_channel", quote="2026-12-08", severity="block")
         quality=dict(status="blocked", findings=[finding])
