@@ -65,10 +65,17 @@ def draft(provider, identity, trace, turns, phase, channel, subject=None, *, str
     outcome, failure = None, trace["analysis_issue"]
     if not failure:
         try:
-            outcome = intelligence.compose(provider, identity, turns, facts, phase, route=decision,
-                                           locale=locale, channel=channel, subject=subject, plan=trace["plan"], staff_replies=staff_replies)
+            options = dict(route=decision, locale=locale, channel=channel, subject=subject, plan=trace["plan"],
+                           staff_replies=staff_replies)
+            outcome = intelligence.compose(provider, identity, turns, facts, phase, **options)
             text = outcome["raw"].strip()
             failure = intelligence.stop_reason(text, turns, facts, route=decision, channel=channel)
+            if failure in intelligence.REWRITE_GUIDANCE:
+                # A completed, rejected output can be rewritten once with the same authorized evidence.
+                trace.update(first_reply_run=outcome, first_output_issue=failure)
+                outcome = intelligence.compose(provider, identity, turns, facts, phase, rewrite=failure, **options)
+                text = outcome["raw"].strip()
+                failure = intelligence.stop_reason(text, turns, facts, route=decision, channel=channel)
         except BudgetStopped:
             if strict:
                 raise

@@ -113,6 +113,9 @@ class RelayP1Test(unittest.TestCase):
                              "unsupported_return_method")
             self.assertIsNone(stop_reason("I cannot confirm whether you can send it back by post.",
                                           [question], facts))
+            for unsafe in ("Please mail the item to us.", "If you prefer, you can mail it back.",
+                           "I cannot confirm the fee, you can still send it back by post."):
+                self.assertEqual(stop_reason(unsafe, [question], facts), "unsupported_return_method")
 
     def test_service_complaint_keeps_separate_source_without_requiring_sku(self):
         with TemporaryDirectory() as tmp:

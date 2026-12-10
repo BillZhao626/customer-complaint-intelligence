@@ -6,10 +6,10 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from src.application.product_quality import active_clauses, dangerous_instruction
+from src.application.product_quality import dangerous_instruction, visible
 from src.application.relay_service import Need, REVIEW_EN, english_name
 
-BUILD = "relay-p1-service-9"
+BUILD = "relay-p1-service-10"
 Polarity = Literal["positive", "negative", "neutral", "mixed", "unknown"]
 SOURCES = {
     "product": "product issue", "shipping": "delivery/logistics issue", "after_sales": "refund/exchange process issue",
@@ -40,6 +40,14 @@ NOTIFICATION_CLAIM = (
     r"|\b(?:email|notice|notification|tracking details)\b.{0,35}\b(?:will follow|will be (?:sent|emailed))\b"
     r"|发货(?:后|了).{0,16}(?:会|将).{0,12}(?:通知|发邮件|发送)"
 )
+
+
+REWRITE_GUIDANCE = {
+    "unsupported_notification": "State the verified delivery status. Leave out all notification and tracking promises.",
+    "unsupported_eligibility": "State that eligibility is pending. Offer only the displayed way to request a review.",
+    "unsupported_return_method": "Explain the return review window and leave the method, postage and address unconfirmed.",
+    "unsupported_order_entry": "Report the inventory record. Checkout and future restock have not been verified.",
+}
 
 
 class Issue(BaseModel):
@@ -181,7 +189,7 @@ def response_path(route, channel):
 
 
 def compose(provider, identity, turns, facts, phase, *, route, locale, channel,
-            direct=False, subject=None, plan=None, staff_replies=()):
+            direct=False, subject=None, plan=None, staff_replies=(), rewrite=None):
     evidence = [dict(key=f["key"], text=f.get("text_en") or f["text"] if locale == "en" else f["text"],
                      value=f["value"], variant=f.get("variant"), line_id=f.get("line_id"),
                      source=f["source"], order_id=f.get("order_id"), unverified=f.get("unverified", [])) for f in facts]
@@ -193,16 +201,27 @@ def compose(provider, identity, turns, facts, phase, *, route, locale, channel,
     if staff_replies and (direct or refers_to_reply):
         payload["earlier_reviewed_staff_replies"] = staff_replies
     if not direct and plan is not None:
-        payload["active_needs"] = [n for n in plan["needs"] if n["mode"] != "declined"]
+        intent = route.get("intent") or {}
+        payload["active_needs"] = [
+            {**need, "variants": [], "condition": ""} if intent.get("edited") and
+            need["kind"] == intent.get("service_kind") else need
+            for need in plan["needs"] if need["mode"] != "declined"
+        ]
         payload["photo_unavailable"] = route.get("declared_unavailable", False)
-    return provider.invoke(identity+":reply", "direct" if direct else "compose",
-        [("system", REPLY), ("human", json.dumps(payload, ensure_ascii=False))], phase=phase)
+    instruction, stage = REPLY, "direct" if direct else "compose"
+    if rewrite:
+        instruction += "\n" + REWRITE_GUIDANCE[rewrite]
+        stage = "rephrase"
+        identity += ":rephrase"
+    return provider.invoke(identity+":reply", stage,
+        [("system", instruction), ("human", json.dumps(payload, ensure_ascii=False))], phase=phase)
 
 
 def asserts_capability(text, pattern):
-    uncertainty = re.compile(r"\b(?:cannot|can't|couldn't|don't know|not sure|whether|not confirmed)\b"
+    uncertainty = re.compile(r"\b(?:cannot|can't|couldn't|don't know|not sure|whether|not confirmed)\b|\bif\s*$"
                              r"|不(?:能|确定|清楚|知道|可)|无法|是否|能否|未(?:确认|核实)", re.I)
-    for clause in active_clauses(text):
+    clauses = re.split(r"[.!?。！？;；\n，,]|\b(?:but|however)\b|但是|不过", visible(text), flags=re.I)
+    for clause in clauses:
         match = re.search(pattern, clause, re.I)
         if match and not uncertainty.search(clause[:match.start()]):
             return True
@@ -225,7 +244,7 @@ def stop_reason(reply, turns, facts, *, route=None, channel="chat"):
         return "unsupported_eligibility"
     unknown = {value for fact in facts for value in fact.get("unverified", [])}
     if "return_method" in unknown and asserts_capability(reply,
-            r"(?:可以|请直接|请把.{0,18})(?:邮寄|寄回|寄到)|\b(?:you (?:can|may|should)|please)\s*(?:send|mail|post|ship|return)\b.{0,60}(?:back|by post|by mail)"):
+            r"(?:可以|请直接|请把.{0,18})(?:邮寄|寄回|寄到)|\b(?:you (?:can|may|should)(?: still)?|please)\s+(?:(?:mail|post)\b|(?:send|ship|return)\b.{0,60}(?:back|by post|by mail|to us))"):
         return "unsupported_return_method"
     if "order_entry" in unknown and asserts_capability(reply,
             r"可以(?:正常|直接)?下单|能正常下单|\byou can (?:place (?:an|the) order|order it|buy it)\b"):
