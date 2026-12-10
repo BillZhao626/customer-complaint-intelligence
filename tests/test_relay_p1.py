@@ -103,6 +103,9 @@ class RelayP1Test(unittest.TestCase):
                          "review_required")
         self.assertEqual(quality_with_verified_dates(lambda *_: previous, run, None,
                          uncertainty + " Your parcel will arrive tomorrow.", True), previous)
+        observed = "I can't verify from the order record whether a shipping notification was sent or when one will arrive."
+        self.assertEqual(quality_with_verified_dates(lambda *_: previous, run, None, observed, True)["status"],
+                         "review_required")
 
     def test_scoped_email_avoids_collecting_unusable_details(self):
         fact = dict(key="refund", value="unknown", text="No refund record.")

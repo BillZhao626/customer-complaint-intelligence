@@ -154,9 +154,9 @@ def quality_with_verified_dates(inherited, run, data, reply, accepted):
         if (has_dispatch_record and finding["code"] == "material_commitment" and
                 quote.casefold() == "will arrive" and len(re.findall(r"\bwill arrive\b", reply, re.I)) == 1):
             # Verify an explicitly unconfirmed notice. The independently checked order record has no notice timing.
-            if re.search(r"\b(?:I can(?:not|'t)|we can(?:not|'t)) confirm[^.!?\n]{0,95}"
-                         r"(?:shipping email|shipping notice|dispatch notice)[^.!?\n]{0,35}"
-                         r"(?:or |and )?when (?:it|one|a shipping (?:notice|email)) will arrive\b", reply, re.I):
+            if re.search(r"\b(?:I|we) can(?:not|['’]t) (?:confirm|verify)[^.!?\n]{0,95}"
+                         r"(?:shipping (?:email|notice|notification)|dispatch notice)[^.!?\n]{0,35}"
+                         r"(?:or |and )?when (?:it|one|a shipping (?:email|notice|notification)) will arrive\b", reply, re.I):
                 excluded.append(finding)
                 uncertain_notification.append(quote)
                 continue
