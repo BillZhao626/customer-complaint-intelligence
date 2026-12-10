@@ -30,7 +30,7 @@ def mail_case(origin, folder, row):
         body=detail["draft"]["body"]
         assert body==trace["reply"], "saved mail differs from the served output"
         return dict(case_id=detail["case_id"],body=body,state=detail["state"],trace=trace,
-                    quality=detail["quality"]["status"])
+                    quality=detail["quality"]["status"], findings=detail["quality"]["findings"])
 
 
 def chat_trace(db_path, session, operation):
@@ -46,12 +46,15 @@ def case_pair(row, origin, folder, ledger):
         result=mail_case(origin, folder, row)
         data=[dict(customer="\n".join(row["turns"]),reply=result["body"],source="mail_saved_draft",
                    trace=result["trace"],saved_case=result["case_id"],draft_state=result["state"],
-                   review_gate=result["quality"])]
+                   review_gate=result["quality"], gate_findings=result["findings"])]
     else:
         result=run_case(origin,row)
         data=[dict(customer=item["text"],reply=item["reply"]["text"],source=item["reply"].get("source"),
                    trace=chat_trace(folder/"chat.sqlite3",result["session"],item["operation"]),
-                   events=item["events"]) for item in result["turns"]]
+                   events=item["events"], route=item["route"], intent=item["intent"]) for item in result["turns"]]
+    if ledger is None:
+        check["turns"] = data
+        return check
     history=[]
     for index,item in enumerate(data,1):
         history.append(item["customer"])
@@ -65,7 +68,7 @@ def case_pair(row, origin, folder, ledger):
             reference=compose(ledger,serial,history,facts,row["split"],route=route,
                               locale=trace.get("locale",row["locale"]),channel=row["channel"],
                               direct=True,subject=row["subject"] if row["channel"]=="email" else None)
-            reference["guard"]=stop_reason(reference["raw"],history,facts)
+            reference["guard"]=stop_reason(reference["raw"],history,facts,route=route,channel=row["channel"])
         except Exception as error:
             reference=dict(error=type(error).__name__)
         check["turns"].append(dict(item,equal_facts_direct=reference))
@@ -83,12 +86,13 @@ def main():
     p.add_argument("--port",type=int,required=True)
     p.add_argument("--only",nargs="*")
     p.add_argument("--omit",nargs="*",default=[])
+    p.add_argument("--no-direct", action="store_true", help="Capture only saved product responses")
     o=p.parse_args()
     data,fingerprint=load_casebook(o.casebook)
     rows=[r for r in data["cases"] if r["split"]==o.split and r["rights"]["provider"] is True
           and (not o.only or r["id"] in o.only) and r["id"] not in o.omit]
     origin=f"http://127.0.0.1:{o.port}"
-    provider=RelayLedger(o.ledger,o.env)
+    provider=None if o.no_direct else RelayLedger(o.ledger,o.env)
     o.output.parent.mkdir(parents=True,exist_ok=True)
     with o.output.open("x",encoding="utf-8",newline="\n") as out, ThreadPoolExecutor(max_workers=2) as workers:
         out.write(json.dumps(dict(casebook_sha256=fingerprint,split=o.split,case_ids=[x["id"] for x in rows],

@@ -5,6 +5,7 @@ export type Summary = {
 export type Source = { id: string; label: string; body: string };
 export type Finding = { code?: string; message?: string; detail?: string; severity: string };
 export type Detail = {
+  scoped_mail_followup?: boolean;
   source_kind?: string;
   validation_reason?: string;
   case_id: string; subject: string; status: string; state: string; revision: number;

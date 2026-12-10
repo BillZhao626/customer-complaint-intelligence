@@ -267,7 +267,11 @@ class Chat:
             elif action == "edit":
                 if scope["route"] != "confirm" or scope["ticket"]:
                     raise Conflict("confirmation expired")
-                scope["intent"] = dict(payload, edited=True)
+                prior_intent = scope["intent"] or {}
+                same_goal = payload["goal"] == prior_intent.get("goal")
+                if payload["goal"] not in ("核对换货资格", "核对售后资格", "仅核对库存") and not same_goal:
+                    raise Conflict("核查事项已变化，请先说明想核对的内容。")
+                scope["intent"] = dict(prior_intent if same_goal else {}, **payload, edited=True)
                 self.event(db, session, "customer_action", object=state["object"], text="我已修改这次想先核对的事项。")
                 self.event(db, session, "offer", object=state["object"], route="confirm", revision=state["revision"])
             elif action == "withdraw":

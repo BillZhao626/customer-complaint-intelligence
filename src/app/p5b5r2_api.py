@@ -54,6 +54,7 @@ class LiveMail(BaseModel):
     body: str = Field(min_length=1, max_length=12000)
     synthetic_confirmed: bool
     operation_id: str = Field(min_length=8, max_length=80)
+    order_id: str | None = Field(default=None, min_length=1, max_length=50)
 
 class FollowupMail(LiveMail):
     revision: int = Field(ge=0)
@@ -137,7 +138,8 @@ def create(db_path, *, web_directory=None, evidence=None, live_driver=None, revi
         # The driver owns a durable request identity and every provider preflight.
         # This route never retries, including network loss after a dispatch.
         try:
-            run = driver().generate_ui(body.subject.strip(), body.body.strip(), body.operation_id)
+            selected = {"order_id": body.order_id} if body.order_id else {}
+            run = driver().generate_ui(body.subject.strip(), body.body.strip(), body.operation_id, **selected)
         except (ImportError, FileNotFoundError):
             return JSONResponse(dict(message='本轮模型预算尚未初始化，未派发请求。', code='not_initialized'),status_code=409)
         except PermissionError:
@@ -177,7 +179,9 @@ def create(db_path, *, web_directory=None, evidence=None, live_driver=None, revi
             if parent['revision']!=body.revision:raise Conflict('Stale revision')
             if parent['state']!='simulated_sent' or not parent['receipt']:raise Conflict('Simulate the approved parent first')
             if parent['quality']['status']=='blocked':raise Conflict('Blocking quality')
-            if not callable(getattr(driver(),'generate_followup_ui',None)):
+            authorize = getattr(driver(), 'followup_allowed', None)
+            if not callable(getattr(driver(),'generate_followup_ui',None)) or (
+                    authorize is not None and not authorize(parent['run'])):
                 return JSONResponse(dict(message='本轮实时续信入口尚未就绪，未派发请求。',code='followup_not_ready'),status_code=409)
             context=threads.messages(case_id);context_hash=digest(context)
             # A tiny immutable request receipt prevents UNKNOWN redispatch after a restart.
@@ -226,6 +230,9 @@ def create(db_path, *, web_directory=None, evidence=None, live_driver=None, revi
         result['conversation_state']=state.extract()
         result['timeline']=[dict(role=m['role'],body=m['text'],source='source_context_not_delivery_receipt') for m in state.messages]
         result['live_dispatch']='EXPLICIT_NEW_MAIL_ONLY'
+        followup_allowed = getattr(live_driver, 'followup_allowed', None)
+        if followup_allowed is not None:
+            result['scoped_mail_followup'] = followup_allowed(c['run'])
         # Read only matching experiment receipts; do not open prior SQLite files.
         if params.get('experiment')!='p5b8r6':result['local_events']=runtime_records(c['run'])+result['local_events']
         with actions.connect() as conn:

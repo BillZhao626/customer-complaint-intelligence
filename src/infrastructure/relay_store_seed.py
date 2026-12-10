@@ -43,6 +43,10 @@ POLICIES = (
      "签收后 14 天内可申请退换核查。无法安全继续使用的商品可优先请客服核查。", "2026-09-01"),
 )
 
+# These published fixture policies explicitly cover returns as well as exchanges.
+# The apparel policy only specifies an exchange window.
+RETURN_WINDOWS = tuple((days, pid, terms) for pid, _, days, _, terms, _ in POLICIES if pid != "APPAREL-30")
+
 # Order, product, variant, store, status, days since placement/delivery, regular entry.
 DEMO_ORDERS = (
     ("BAG-1027","BAG",0,"WEST","pickup",5,None,1),
@@ -80,7 +84,7 @@ def seed(db):
     db.executemany("INSERT INTO store_locations VALUES (?,?,?)", LOCATIONS)
     db.executemany("INSERT INTO store_customers VALUES (?,?)",
                    [(f"C{i:03}", f"模拟客户 {i:02}") for i in range(1, 13)])
-    db.executemany("INSERT INTO store_policies VALUES (?,?,?,?,?,?)", POLICIES)
+    db.executemany("INSERT INTO store_policies(id,category,exchange_days,evidence_hint,terms,effective_on) VALUES (?,?,?,?,?,?)", POLICIES)
     items = {}
     for pid, name, category, variants, base, desc in CATALOG:
         db.execute("INSERT INTO store_products VALUES (?,?,?,?)", (pid, name, category, desc))

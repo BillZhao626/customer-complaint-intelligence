@@ -56,6 +56,9 @@ CREATE TABLE IF NOT EXISTS store_refunds (
     status TEXT NOT NULL CHECK(status IN ('awaiting_return','processing','completed')),
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS store_mail_intake (
+    operation_id TEXT PRIMARY KEY, scope_sha256 TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS store_requests (
     id TEXT PRIMARY KEY, order_id TEXT NOT NULL REFERENCES store_orders(id),
     session_id TEXT, operation_id TEXT NOT NULL, goal TEXT NOT NULL, requested_variant TEXT,

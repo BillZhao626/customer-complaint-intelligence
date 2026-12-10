@@ -81,16 +81,17 @@ function IntentCard({value, disabled, edit, confirm, withdraw}: {value: Intent; 
       if (await edit(form)) setForm(null);
     }}>
       <label>事项<select value={form.goal} onChange={e=>setForm({...form,goal:e.target.value})}>
+        {value.goal&&!['核对换货资格','核对售后资格','仅核对库存'].includes(value.goal)&&<option>{value.goal}</option>}
         <option>核对换货资格</option><option>核对售后资格</option><option>仅核对库存</option>
       </select></label>
       <label>尺码或偏好<input value={form.size} maxLength={24} onChange={e=>setForm({...form,size:e.target.value})}/></label>
-      <label>办理条件<textarea value={form.condition} maxLength={480} required
+      <label>办理条件<textarea value={form.condition} maxLength={480}
         onChange={e=>setForm({...form,condition:e.target.value})}/></label>
       <div className="m2-actions"><button type="button" onClick={()=>setForm(null)}>取消</button>
         <button className="m2-primary" disabled={disabled}>保存修改</button></div>
     </form> : <>
       <dl className="m2-fields"><div><dt>事项</dt><dd>{value.goal}</dd></div>{value.size &&
-        <div><dt>偏好</dt><dd>{value.size}</dd></div>}<div><dt>条件</dt><dd>{value.condition}</dd></div></dl>
+        <div><dt>偏好</dt><dd>{value.size}</dd></div>}{value.condition&&<div><dt>条件</dt><dd>{value.condition}</dd></div>}</dl>
       <small>确认后将这项核查登记到本地客服工作台。</small>
       <div className="m2-actions"><button type="button" onClick={withdraw} disabled={disabled}>撤回待确认诉求</button>
         <button type="button" onClick={()=>setForm({...value})} disabled={disabled}>修改诉求</button>

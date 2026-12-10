@@ -6,59 +6,76 @@ import logging
 import re
 
 from src.application import p7_m2_chat_policy as legacy
-from src.application import p7_m2_service_facts as service
+from src.application import p7_m2_service_facts as original_facts
+from src.application import relay_service
+from src.application.mail_threads import assemble_context
+from src.application.relay_corpus import CONTACT
+from src.infrastructure.relay_ledger import BudgetStopped
 from src.application import relay_intelligence as intelligence
 from src.application.p5b8_product import make_run
 from src.application.p7_m2_chat import Chat, now
 from src.domain.contracts import EmailInput, digest, idempotency_key
 
 LOGGER = logging.getLogger(__name__)
+NO_PHOTO = re.compile(r"(?:没法|不能|无法|没人能|拍不了).{0,16}(?:拍|照|上传)"
+                      r"|(?:can't|cannot|unable to).{0,18}(?:photo|upload)", re.I)
 
 
 def locale_for(turns):
-    return "en" if all(turn.isascii() for turn in turns) else "zh"
+    return "zh" if any(re.search(r"[\u3400-\u9fff]", turn) for turn in turns) else "en"
 
 
-def read_context(provider, identity, email, turns, phase, order, material, provisional, edited=None):
-    plan, analysis, initial, issue = None, None, None, None
+def read_context(provider, identity, email, turns, phase, order, material, *, subject=None, strict=False):
+    locale = locale_for(turns)
     try:
-        plan, initial = intelligence.analyze(provider, identity, turns, phase)
-        analysis = intelligence.projection(plan, order)
+        plan, interpretation = intelligence.analyze(provider, identity, turns, phase, order=order, subject=subject)
+    except BudgetStopped:
+        if strict:
+            raise
+        plan, interpretation, issue = None, None, "provider_stopped"
     except Exception as failure:
-        issue = type(failure).__name__
-        LOGGER.info("Pilot interpretation unavailable (%s)", issue)
+        plan, interpretation, issue = None, None, type(failure).__name__
+        LOGGER.info("Relay interpretation unavailable (%s)", issue)
+    else:
+        issue = None
+    if plan is None:
         analysis = legacy.fallback_analysis(email, scoped=True)
-    facts = intelligence.checks(order, turns, plan, material, provisional=provisional)
-    # The shipment tool describes the outbound parcel only. For refunds no
-    # reverse-logistics scan is available in the current database snapshot.
-    if any(fact["key"]=="refund" for fact in facts) and re.search(r"退回|退件|退货|returned|sent.*back",turns[-1],re.I):
-        facts=[fact for fact in facts if fact["key"] not in ("delivery","eligibility","policy")]
-    decision = intelligence.choose_route(order, turns, plan, facts, material, edited=edited)
-    locale = plan.locale if plan else locale_for(turns)
+        # The fallback can read straightforward states. It never proposes an operation.
+        facts = [f for f in original_facts.read_results(order, turns[-1], material=material)
+                 if f["key"] in ("refund", "delivery", "order")]
+        decision = dict(route="direct" if facts else "general")
+    else:
+        analysis = intelligence.projection(plan, order)
+        unavailable = bool(plan.material_unavailable_quote or any(
+            NO_PHOTO.search(t) or legacy.DECLINED.search(t) for t in turns)
+            or (material and material["status"] == "unavailable"))
+        facts, decision = relay_service.serve(order, plan.needs, material=material, unavailable=unavailable,
+            human_requested=legacy.explicit_human_request(turns[-1]))
     return dict(analysis=analysis, plan=plan.model_dump() if plan else None,
-                analysis_run=initial, analysis_issue=issue, service_facts=facts, decision=decision, locale=locale)
+                analysis_run=interpretation, analysis_issue=issue, service_facts=facts,
+                decision=decision, locale=locale)
 
 
-def draft(provider, identity, trace, turns, phase, channel, subject=None):
+def draft(provider, identity, trace, turns, phase, channel, subject=None, *, strict=False):
     facts, decision, locale = trace["service_facts"], trace["decision"], trace["locale"]
-    outcome, failure = None, None
-    try:
-        outcome = intelligence.compose(provider, identity, turns, facts, phase, route=decision,
-                                       locale=locale, channel=channel, subject=subject)
-        text = outcome["raw"].strip()
-        failure = intelligence.stop_reason(text, turns, facts)
-        if failure=="invented_channel":
-            cleaned=intelligence.remove_invented_route(text)
-            if cleaned and not intelligence.stop_reason(cleaned,turns,facts):
-                trace["removed_unsupported_channel"]=True
-                text, failure = cleaned, None
-    except Exception as error:
-        failure = type(error).__name__
+    outcome, failure = None, trace["analysis_issue"]
+    if not failure:
+        try:
+            outcome = intelligence.compose(provider, identity, turns, facts, phase, route=decision,
+                                           locale=locale, channel=channel, subject=subject, plan=trace["plan"])
+            text = outcome["raw"].strip()
+            failure = intelligence.stop_reason(text, turns, facts, route=decision, channel=channel)
+        except BudgetStopped:
+            if strict:
+                raise
+            failure = "provider_stopped"
+        except Exception as error:
+            failure = type(error).__name__
     if failure:
-        text = intelligence.safe_reply(facts, decision, locale)
+        text = intelligence.safe_reply(facts, decision, locale, channel)
     trace.update(reply=text, output_issue=failure, reply_run=outcome,
                  service_result="partly_answered" if failure else
-                 {"confirm":"confirm","human":"human","bind":"bind"}.get(decision["route"],"answered"))
+                 (decision["route"] if decision["route"] in ("confirm", "human", "bind") else "answered"))
 
 
 class RelayPilotChat(Chat):
@@ -66,33 +83,38 @@ class RelayPilotChat(Chat):
         if self.provider is None:
             return super().run_turn(session, operation, object_id, scope)
         trace = dict(operation=operation, object=object_id, start=now(), live=True, build=intelligence.BUILD)
-        order = self.orders.get(object_id)
         turns = scope["texts"]
         try:
             if not self.stage(session, operation, object_id, "analyzing", "正在查看这次的问题…"):
                 return self.finish_turn(session, operation, object_id, scope, trace, suppress=True)
+            order = self.orders.get(object_id)
             email = legacy.email_input(session, order["label"] if order else "客户会话", operation, turns)
-            first_facts = list(service.read_results(order, turns[-1], intent=scope["intent"], material=scope["material"]))
-            for fact in first_facts:
-                if not self.publish_fact(session, operation, object_id, fact):
-                    return self.finish_turn(session, operation, object_id, scope, trace, suppress=True)
-            ident = f"customer:{session}:{operation}"
-            trace.update(read_context(self.provider, ident, email, turns, self.phase, order, scope["material"],
-                                      first_facts, edited=scope["intent"]))
-            published={digest(fact) for fact in first_facts}
+            identity = f"customer:{session}:{operation}"
+            trace.update(read_context(self.provider, identity, email, turns, self.phase, order, scope["material"]))
             for fact in trace["service_facts"]:
-                if digest(fact) not in published and not self.publish_fact(session, operation, object_id, fact):
+                if not self.publish_fact(session, operation, object_id, fact):
                     return self.finish_turn(session, operation, object_id, scope, trace, suppress=True)
             if not self.stage(session, operation, object_id, "generating", "正在整理答复…"):
                 return self.finish_turn(session, operation, object_id, scope, trace, suppress=True)
-            draft(self.provider,ident,trace,turns,self.phase,"chat")
+            draft(self.provider, identity, trace, turns, self.phase, "chat")
             if trace["analysis_run"]:
                 trace["analysis_id"] = trace["analysis_run"]["request_id"]
         except Exception as error:
-            LOGGER.info("Retail service turn unavailable (%s)", type(error).__name__)
+            LOGGER.info("Relay service turn unavailable (%s)", type(error).__name__)
             trace.update(error=type(error).__name__, reply=intelligence.safe_reply(
-                trace.get("service_facts",[]),trace.get("decision",{"route":"general"}),locale_for(turns)))
+                trace.get("service_facts", []), trace.get("decision", {"route": "general"}), locale_for(turns)))
         self.finish_turn(session, operation, object_id, scope, trace)
+
+    def verification_summary(self, order, ticket):
+        facts = relay_service.staff_facts(order, ticket["intent"], ticket["material"])
+        if facts is None:
+            return super().verification_summary(order, ticket)
+        notes = [f["text"] for f in facts]
+        if ticket["intent"]["service_kind"] == "complaint":
+            notes.append("已核对同案订单和来信，投诉仍在核查，责任尚未确认。")
+        if not notes:
+            notes.append("已核对同案订单，后续处理仍待客服确认。")
+        return " ".join(notes), facts
 
 
 def quality_with_verified_dates(inherited, run, data, reply, accepted):
@@ -100,7 +122,7 @@ def quality_with_verified_dates(inherited, run, data, reply, accepted):
     trace=run.metadata.get("relay_pilot")
     if not trace or not reply:
         return result
-    dates={stamp for fact in trace["service_facts"] if fact["key"]=="refund"
+    dates={stamp for fact in trace["service_facts"] if fact["key"] in ("refund", "delivery")
            for stamp in intelligence.DATE.findall(fact["text"])}
     if not dates:
         return result
@@ -109,7 +131,7 @@ def quality_with_verified_dates(inherited, run, data, reply, accepted):
         quote=finding["quote"]
         if finding["code"]!="unverified_contact_channel" or quote not in dates:
             continue
-        context=rf"(?:更新(?:时间|日期)?(?:是|为|于)?|updated (?:on|at))\s*{quote}"
+        context=rf"(?:更新(?:时间|日期)?(?:是|为|于)?|updated (?:on|at)|物流记录[（(]|outbound scan [(])\s*{quote}"
         hits=re.findall(context,reply,re.I)
         if hits and len(hits)==reply.count(quote):
             excluded.append(finding)
@@ -120,43 +142,98 @@ def quality_with_verified_dates(inherited, run, data, reply, accepted):
     return dict(result,findings=remaining,status=status,verified_record_dates=[item["quote"] for item in excluded])
 
 
+ORDER_REFERENCE = re.compile(r"(?<![A-Za-z0-9])[A-Z]{2,5}-[0-9]{3,4}(?![A-Za-z0-9])", re.I | re.ASCII)
+
+
 class RelayPilotMail:
-    def __init__(self, provider, orders, cases, phase):
-        self.provider=provider
-        self.orders=orders
-        self.phase=phase
-        self.cases={(row["subject"],"\n".join(row["turns"])):row for row in cases if row["channel"]=="email"}
+    def __init__(self, provider, orders, cases, phase, *, sandbox_intake=False):
+        self.provider = provider
+        self.orders = orders
+        self.phase = phase
+        self.sandbox_intake = sandbox_intake
+        self.cases = {(row["subject"], "\\n".join(row["turns"])): row
+                      for row in cases if row["channel"] == "email"}
 
     def status_ui(self):
-        report=self.provider.report()
-        enabled=bool(self.cases) and not report["sealed"] and report["requests"]<report["request_cap"]
-        return dict(enabled=enabled,remaining_requests=report["request_cap"]-report["requests"],
+        report = self.provider.report()
+        enabled = (bool(self.cases or self.sandbox_intake) and not report["sealed"]
+                   and report["requests"] < report["request_cap"])
+        return dict(enabled=enabled, remaining_requests=report["request_cap"]-report["requests"],
                     remaining_cny=report["fee_cap_cny"]-report["peak_accounted_cny"],
-                    provider_cap=report["request_cap"],scope="Relay Store 授权开发样本",
+                    provider_cap=report["request_cap"],
+                    scope="Relay Store 模拟客户邮箱" if self.sandbox_intake else "Relay Store 授权开发样本",
+                    orders=self.orders.order_cards(self.orders) if self.sandbox_intake else [],
                     halted=None if enabled else "本轮付费派发关闭")
 
-    def generate_ui(self, subject, body, operation_id):
-        case=self.cases.get((subject,body))
-        if case is None:
-            raise PermissionError("This pilot accepts only approved casebook emails")
-        email=EmailInput(email_id=f"relay-{case['id']}-{operation_id}",subject=subject,body=body)
-        order=self.orders[case["order_id"]]
-        first=list(service.read_results(order,body))
-        ident=f"mail:{case['id']}:{operation_id}"
-        trace=read_context(self.provider,ident,email,[body],self.phase,order,None,first)
-        draft(self.provider,ident,trace,[body],self.phase,"email",subject)
-        started=datetime.now(timezone.utc).isoformat(timespec="milliseconds")
-        analysis, reply = trace["analysis_run"], trace["reply_run"]
-        rid=reply["request_id"] if reply else digest([ident, body])
-        result=make_run(dict(email=email.model_dump(),analysis=dict(data=trace["analysis"],
-            call=dict(run_id=analysis["request_id"] if analysis else rid)),
-            replies={"A_GUIDED":dict(reply=trace["reply"],runtime=dict(facts=[],events=[]),call=dict(
-                run_id=rid,raw=json.dumps(dict(reply=trace["reply"]),ensure_ascii=False),
+    @staticmethod
+    def admit_sandbox(subject, body):
+        if CONTACT.search(subject) or CONTACT.search(body) or len((subject+body).encode()) > 5500:
+            raise PermissionError("Sandbox mail requires short, de-identified fixture input")
+
+    def resolve(self, subject, body, selected=None):
+        references = {value.upper() for value in ORDER_REFERENCE.findall(subject+"\\n"+body)}
+        if selected is not None and selected not in self.orders:
+            raise PermissionError("Order selection is outside this mailbox")
+        if selected:
+            references.add(selected)
+        if len(references) != 1:
+            return None
+        return self.orders.get(references.pop())
+
+    def generate_ui(self, subject, body, operation_id, *, order_id=None):
+        case = self.cases.get((subject, body))
+        if case and order_id is None:
+            order = self.orders[case["order_id"]]
+            admission = "licensed_frozen"
+        elif self.sandbox_intake:
+            self.admit_sandbox(subject, body)
+            order = self.resolve(subject, body, order_id)
+            admission = "staff_attested_sandbox"
+        else:
+            raise PermissionError("This instance only accepts its authorized casebook")
+        email = EmailInput(email_id=f"relay-mail-{operation_id}", subject=subject, body=body)
+        return self.generate(email, [body], order, admission, operation_id)
+
+    def followup_allowed(self, parent):
+        trace = parent.metadata.get("relay_pilot", {})
+        return self.sandbox_intake and trace.get("input_scope") == "staff_attested_sandbox"
+
+    def generate_followup_ui(self, parent, body, operation_id, *, context_messages, subject):
+        trace = parent.metadata.get("relay_pilot", {})
+        if not self.followup_allowed(parent):
+            raise PermissionError("This thread does not allow sandbox follow-ups")
+        self.admit_sandbox(subject, body)
+        selected = trace.get("bound_order")
+        order = self.resolve(subject, body, selected)
+        history = [row["body"] for row in context_messages if row["role"] == "customer"]
+        self.admit_sandbox(subject, "\\n".join([*history, body]))
+        email = EmailInput(email_id=f"relay-mail-{operation_id}", subject=subject,
+                           body=assemble_context(context_messages, subject=subject, body=body))
+        return self.generate(email, [*history, body], order, "staff_attested_sandbox", operation_id,
+                             context_hash=digest(context_messages))
+
+    def generate(self, email, turns, order, admission, operation_id, context_hash=None):
+        subject = email.subject
+        self.orders.claim_mail_input(operation_id, dict(
+            subject=subject, body=email.body, order=order["id"] if order else None,
+            admission=admission, context=context_hash))
+        identity = f"mail:p1:{operation_id}"
+        trace = read_context(self.provider, identity, email, turns, self.phase, order, None,
+                             subject=subject, strict=True)
+        trace.update(input_scope=admission, bound_order=order["id"] if order else None)
+        draft(self.provider, identity, trace, turns, self.phase, "email", subject, strict=True)
+        started = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+        interpretation, reply = trace["analysis_run"], trace["reply_run"]
+        rid = reply["request_id"] if reply else digest([identity, email.body])
+        result = make_run(dict(email=email.model_dump(), analysis=dict(data=trace["analysis"],
+            call=dict(run_id=interpretation["request_id"] if interpretation else rid)),
+            replies={"A_GUIDED": dict(reply=trace["reply"], runtime=dict(facts=[], events=[]), call=dict(
+                run_id=rid, raw=json.dumps(dict(reply=trace["reply"]), ensure_ascii=False),
                 elapsed_ms=reply["elapsed_ms"] if reply else 0.0,
-                metadata=dict(dispatch_at=started,provider_body_deltas=reply["body_deltas"] if reply else 0)))},
-            dataset_role="SOURCE_GROUNDED_DEVELOPMENT",annotation_status="AI_PROVISIONAL_NOT_HUMAN_GOLD"))
-        config=result.config.model_copy(update=dict(prompt_version=intelligence.BUILD,
-            parameters=dict(result.config.parameters,arm="Relay Store 候选",product_build=intelligence.BUILD,
-                            product_transport="bounded_deepseek",source="relay_pilot_mail")))
-        return result.model_copy(update=dict(config=config,cohort_id=config.cohort_id,
-             idempotency_key=idempotency_key(email,config),metadata=dict(result.metadata,relay_pilot=trace)))
+                metadata=dict(dispatch_at=started, provider_body_deltas=reply["body_deltas"] if reply else 0)))},
+            dataset_role="SOURCE_GROUNDED_DEVELOPMENT", annotation_status="AI_PROVISIONAL_NOT_HUMAN_GOLD"))
+        config = result.config.model_copy(update=dict(prompt_version=intelligence.BUILD,
+            parameters=dict(result.config.parameters, arm="Relay Store 候选", product_build=intelligence.BUILD,
+                            context_hash=context_hash, product_transport="bounded_deepseek", source="relay_pilot_mail")))
+        return result.model_copy(update=dict(config=config, cohort_id=config.cohort_id,
+            idempotency_key=idempotency_key(email, config), metadata=dict(result.metadata, relay_pilot=trace)))

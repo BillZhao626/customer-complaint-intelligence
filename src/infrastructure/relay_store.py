@@ -9,7 +9,7 @@ import sqlite3
 from uuid import uuid4
 
 from src.domain.contracts import digest
-from src.infrastructure.relay_store_seed import AS_OF, DEMO_CUSTOMER, seed
+from src.infrastructure.relay_store_seed import AS_OF, DEMO_CUSTOMER, RETURN_WINDOWS, seed
 
 SCHEMA = Path(__file__).with_suffix(".sql")
 SOURCE = "Relay Store 业务记录"
@@ -40,6 +40,20 @@ class RelayStore(Mapping):
                 if not db.execute("SELECT 1 FROM store_metadata WHERE name='seed'").fetchone():
                     seed(db)
                     db.execute("INSERT INTO store_metadata VALUES ('seed','relay-store-1')")
+                self.add_service_scope(db)
+
+    @staticmethod
+    def add_service_scope(db):
+        policies = {row["name"] for row in db.execute("PRAGMA table_info(store_policies)")}
+        if "return_days" not in policies:
+            db.execute("ALTER TABLE store_policies ADD COLUMN return_days INTEGER CHECK(return_days > 0)")
+            db.executemany("UPDATE store_policies SET return_days=? WHERE id=? AND terms=?",
+                           RETURN_WINDOWS)
+        requests = {row["name"] for row in db.execute("PRAGMA table_info(store_requests)")}
+        if "service_kind" not in requests:
+            db.execute("ALTER TABLE store_requests ADD COLUMN service_kind TEXT")
+        if "line_id" not in requests:
+            db.execute("ALTER TABLE store_requests ADD COLUMN line_id INTEGER")
 
     def connect(self):
         db = sqlite3.connect(self.path, timeout=12)
@@ -83,12 +97,20 @@ class RelayStore(Mapping):
                 JOIN store_products p ON p.id=s.product_id
                 WHERE i.order_id=? ORDER BY i.line_id""", (order_id,))]
             primary = line_items[0]
-            policy = db.execute("""SELECT * FROM store_policies WHERE category=? AND effective_on <= ?
-                ORDER BY effective_on DESC LIMIT 1""", (primary["category"], AS_OF)).fetchone()
-            inventory = [dict(item) for item in db.execute("""
-                SELECT s.variant,s.id AS sku,i.quantity,i.checked_at FROM store_skus s LEFT JOIN store_inventory i
-                ON i.sku_id=s.id AND i.store_id=? WHERE s.product_id=? ORDER BY s.id""",
-                (row["store_id"], primary["product_id"]))]
+            days = ((date.fromisoformat(AS_OF) - date.fromisoformat(row["delivered_at"])).days
+                    if row["delivered_at"] else None)
+            line_services = {}
+            for line in line_items:
+                rule = db.execute("""SELECT * FROM store_policies WHERE category=? AND effective_on <= ?
+                    ORDER BY effective_on DESC,id LIMIT 1""", (line["category"], AS_OF)).fetchone()
+                inventory = [dict(item) for item in db.execute("""
+                    SELECT s.variant,s.id AS sku,i.quantity,i.checked_at FROM store_skus s LEFT JOIN store_inventory i
+                    ON i.sku_id=s.id AND i.store_id=? WHERE s.product_id=? ORDER BY s.id""",
+                    (row["store_id"], line["product_id"]))]
+                line_services[line["line_id"]] = dict(availability_records=inventory,
+                    policy=dict(rule) if rule else None, days_from_delivery=days)
+            primary_service = line_services[primary["line_id"]]
+            policy, inventory = primary_service["policy"], primary_service["availability_records"]
             shipments = [dict(item) for item in db.execute("""SELECT * FROM store_shipments
                 WHERE order_id=? ORDER BY checked_at DESC,id""", (order_id,))]
             parcels = [dict(item) for item in db.execute("""SELECT shipment_id,line_id,quantity
@@ -97,8 +119,7 @@ class RelayStore(Mapping):
                 FROM store_refunds WHERE order_id=? ORDER BY updated_at DESC,id""", (order_id,))]
         order = dict(row)
         eligibility = "pending"
-        if row["entry_open"] and row["delivered_at"] and policy:
-            days = (date.fromisoformat(AS_OF) - date.fromisoformat(row["delivered_at"])).days
+        if row["entry_open"] and days is not None and policy:
             eligibility = "eligible" if 0 <= days <= policy["exchange_days"] else "outside_window"
         shipment = shipments[0] if shipments else None
         if row["status"] == "pickup" and shipment and shipment["location"]:
@@ -113,7 +134,17 @@ class RelayStore(Mapping):
                     service=dict(source=SOURCE, as_of=AS_OF, eligibility=eligibility,
                                  inventory={r["variant"]: availability(r["quantity"]) for r in inventory},
                                  availability_records=inventory, policy=dict(policy) if policy else None),
-                    line_items=line_items, shipments=shipments, parcels=parcels, refunds=refunds)
+                    line_items=line_items, line_services=line_services, shipments=shipments,
+                    parcels=parcels, refunds=refunds)
+
+    def claim_mail_input(self, operation, scope):
+        fingerprint = digest(scope)
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("INSERT OR IGNORE INTO store_mail_intake VALUES (?,?)", (operation, fingerprint))
+            saved, = db.execute("SELECT scope_sha256 FROM store_mail_intake WHERE operation_id=?", (operation,)).fetchone()
+            if saved != fingerprint:
+                raise PermissionError("Mail operation already has a different scope")
 
     def register_check(self, db, *, session, operation, order_id, intent, revision, material, timestamp):
         # The caller holds the same BEGIN IMMEDIATE transaction as the confirmed chat operation.
@@ -131,9 +162,17 @@ class RelayStore(Mapping):
             return self.request_for_session(db, session, prior["id"])
         request_id = "SR-" + uuid4().hex[:16].upper()
         receipt_id = "RC-" + uuid4().hex[:16].upper()
-        db.execute("""INSERT INTO store_requests VALUES (?,?,?,?,?,?,?,?,'received',?,?)""",
+        line_id = intent.get("line_id")
+        if line_id is not None and not db.execute(
+                "SELECT 1 FROM store_order_items WHERE order_id=? AND line_id=?", (order_id, line_id)
+        ).fetchone():
+            raise KeyError("order line")
+        db.execute("""INSERT INTO store_requests
+            (id,order_id,session_id,operation_id,goal,requested_variant,customer_condition,
+             interaction_revision,status,created_at,updated_at,service_kind,line_id)
+            VALUES (?,?,?,?,?,?,?,?,'received',?,?,?,?)""",
                    (request_id, order_id, session, operation, intent["goal"], intent.get("size"),
-                    intent.get("condition"), revision, timestamp, timestamp))
+                    intent.get("condition"), revision, timestamp, timestamp, intent.get("service_kind"), line_id))
         db.execute("INSERT INTO store_receipts VALUES (?,?,'register_review',?,?)",
                    (receipt_id, request_id, timestamp, identity))
         if material and material["status"] == "received":
@@ -147,7 +186,7 @@ class RelayStore(Mapping):
 
     def request_for_session(self, db, session, request_id):
         row = db.execute("""SELECT q.id AS request_id,q.order_id,q.status,q.goal,q.requested_variant,
-            q.customer_condition,q.updated_at,r.id AS receipt_id,r.issued_at
+            q.customer_condition,q.updated_at,q.service_kind,q.line_id,r.id AS receipt_id,r.issued_at
             FROM store_requests q JOIN store_receipts r ON r.request_id=q.id
             WHERE q.session_id=? AND q.id=?""", (session, request_id)).fetchone()
         if row is None:

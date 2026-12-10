@@ -37,7 +37,8 @@ class Command(BaseModel):
     action: Literal["message", "bind", "edit", "unavailable", "confirm", "human", "withdraw"]
     text: str | None = Field(default=None, min_length=1, max_length=2000)
     object: str | None = Field(default=None, min_length=1, max_length=50)
-    goal: Literal["核对换货资格", "核对售后资格", "仅核对库存"] | None = None
+    goal: Literal["核对换货资格", "核对售后资格", "仅核对库存", "核对退货资格",
+                  "核对物流异常", "核查缺件", "核查退款进度", "核查投诉"] | None = None
     size: str = Field(default="", max_length=24)
     condition: str = Field(default="", max_length=480)
 
@@ -46,7 +47,7 @@ class Command(BaseModel):
             return dict(text=self.text)
         if self.action == "bind" and self.object:
             return dict(object=self.object)
-        if self.action == "edit" and self.goal and self.condition:
+        if self.action == "edit" and self.goal:
             if self.size and not re.fullmatch(r"[A-Za-z0-9 -]{1,24}|同款|大一码|小一码", self.size):
                 raise ValueError("请填写有效的尺码或「同款」。")
             return dict(goal=self.goal, size=self.size, condition=self.condition)
