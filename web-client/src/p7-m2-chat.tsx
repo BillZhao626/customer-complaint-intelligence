@@ -5,7 +5,7 @@ import {Icon, Tag} from './p5b5';
 import {ChatInsights} from './p7-m2-chat-insights';
 import './p7-m2-chat.css';
 
-type Intent = {goal: string; size: string; condition: string; edited?: boolean};
+type Intent = {goal: string; size: string; condition: string; edited?: boolean; service_kind?: string; line_id?: number|null};
 type Order = {id: string; label: string};
 type State = {revision: number; object: string | null; orders: Order[]; busy: boolean;
   route: string | null; intent: Intent | null; material: {status: string} | null; status: string | null; live: boolean};
@@ -74,6 +74,8 @@ function OrderChooser({state, choose, disabled}: {state: State; choose: (id: str
 function IntentCard({value, disabled, edit, confirm, withdraw}: {value: Intent; disabled: boolean;
   edit: (intent: Intent)=>Promise<boolean>; confirm: ()=>void; withdraw: ()=>void}) {
   const [form, setForm] = useState<Intent | null>(null);
+  const choices = value.service_kind && value.line_id == null ? [value.goal] :
+    [...new Set([value.goal, '核对换货资格', '核对售后资格', '仅核对库存'])];
   return <section className="m2-card" aria-label="核对诉求">
     <h3>核对这次想先查什么</h3>
     {form ? <form className="m2-intent-edit" onSubmit={async e=>{
@@ -81,8 +83,7 @@ function IntentCard({value, disabled, edit, confirm, withdraw}: {value: Intent; 
       if (await edit(form)) setForm(null);
     }}>
       <label>事项<select value={form.goal} onChange={e=>setForm({...form,goal:e.target.value})}>
-        {value.goal&&!['核对换货资格','核对售后资格','仅核对库存'].includes(value.goal)&&<option>{value.goal}</option>}
-        <option>核对换货资格</option><option>核对售后资格</option><option>仅核对库存</option>
+        {choices.map(goal=><option key={goal}>{goal}</option>)}
       </select></label>
       <label>尺码或偏好<input value={form.size} maxLength={24} onChange={e=>setForm({...form,size:e.target.value})}/></label>
       <label>办理条件<textarea value={form.condition} maxLength={480}

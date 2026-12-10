@@ -9,6 +9,7 @@ import unittest
 from fastapi.testclient import TestClient
 
 from relay import create_relay
+from src.application.relay_intelligence import stop_reason
 from src.application.relay_service import Need, serve
 from src.infrastructure.relay_store import RelayStore
 
@@ -101,6 +102,48 @@ class RelayP1Test(unittest.TestCase):
             separate, _ = serve(order, [need("return", "另买的毛衣能退吗", separate=True)])
             self.assertEqual(separate[0]["value"], "separate_item")
             self.assertIsNone(separate[0]["line_id"])
+
+    def test_eligibility_does_not_authorize_mail_returns(self):
+        with TemporaryDirectory() as tmp:
+            order = RelayStore(Path(tmp)/"store.sqlite3")["RJT-310"]
+            question = "Can I send it back by post?"
+            facts, _ = serve(order, [need("return", question)])
+            self.assertEqual(facts[0]["value"], "within_window")
+            self.assertEqual(stop_reason("Yes, you can send it back by post.", [question], facts),
+                             "unsupported_return_method")
+            self.assertIsNone(stop_reason("I cannot confirm whether you can send it back by post.",
+                                          [question], facts))
+
+    def test_service_complaint_keeps_separate_source_without_requiring_sku(self):
+        with TemporaryDirectory() as tmp:
+            order = RelayStore(Path(tmp)/"store.sqlite3")["RJT-316"]
+            facts, route = serve(order, [need("complaint", "我想投诉今天打电话的客服",
+                                             item="打电话的客服", mode="request", separate=True)])
+            self.assertFalse(facts)
+            self.assertEqual(route["route"], "confirm")
+            self.assertEqual(route["intent"]["service_kind"], "complaint")
+            self.assertIsNone(route["intent"]["line_id"])
+
+    def test_size_guard_distinguishes_l_from_xxl(self):
+        with TemporaryDirectory() as tmp:
+            order = RelayStore(Path(tmp)/"store.sqlite3")["TOP-1158"]
+            question = "L 和 XXL 有货吗？"
+            facts, _ = serve(order, [need("inventory", question, variants=("L", "XXL"))])
+            self.assertIsNone(stop_reason("L 无货，XXL 有货。", [question], facts))
+            self.assertEqual(stop_reason("L 有货，XXL 有货。", [question], facts), "unsupported_availability")
+
+    def test_supplement_keeps_confirmed_preference_and_given_conditions(self):
+        with TemporaryDirectory() as tmp:
+            order = RelayStore(Path(tmp)/"store.sqlite3")["RJT-302"]
+            edit = dict(edited=True, service_kind="exchange", line_id=1, size="L", condition="先看库存")
+            facts, route = serve(order, [need("exchange", "那能换吗", variants=("XL",), review=True)], edited=edit)
+            self.assertEqual(route["intent"]["size"], "L")
+            self.assertEqual(route["intent"]["condition"], "先看库存")
+            self.assertEqual([f["variant"] for f in facts if f["key"]=="inventory"], ["L"])
+
+    def test_block_unverified_fulfillment_claims(self):
+        for reply in ("第二双鞋已重新发货。", "退款现已到账。"):
+            self.assertEqual(stop_reason(reply, ["现在有什么进展？"], []), "unsupported_claim")
 
     def test_order_quantity_is_independent_of_packing_and_carrier_scan(self):
         with TemporaryDirectory() as tmp:

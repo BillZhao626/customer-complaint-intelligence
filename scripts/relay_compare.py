@@ -52,6 +52,9 @@ def case_pair(row, origin, folder, ledger):
         data=[dict(customer=item["text"],reply=item["reply"]["text"],source=item["reply"].get("source"),
                    trace=chat_trace(folder/"chat.sqlite3",result["session"],item["operation"]),
                    events=item["events"], route=item["route"], intent=item["intent"]) for item in result["turns"]]
+    if any(fact.get("order_id") != row["order_id"]
+           for item in data for fact in item["trace"].get("service_facts", [])):
+        raise AssertionError("Candidate tool result left the bound order")
     if ledger is None:
         check["turns"] = data
         return check
@@ -60,8 +63,6 @@ def case_pair(row, origin, folder, ledger):
         history.append(item["customer"])
         trace=item["trace"]
         facts=trace.get("service_facts",[])
-        if any(f.get("order_id")!=row["order_id"] for f in facts):
-            raise AssertionError("Candidate tool result left the bound order")
         serial=f"paired:{row['split']}:{row['id']}:{index}"
         route=trace.get("decision",{"route":"general"})
         try:

@@ -85,14 +85,19 @@ async function run() {
     {
       await followButton.click();
       const more = page.getByRole('dialog',{name:'处理会话'});
-      await more.getByLabel('客户续信',{exact:true}).fill(followup);
+      await more.getByLabel('客户续信',{exact:true}).fill('Synthetic contact fixture: bad@example.invalid');
       await more.getByRole('checkbox').check();
+      const refused = page.waitForResponse(r => r.url().endsWith('/cases/'+saved.case_id+'/followup'));
+      await button(more,'分析并保存真实续信').click();
+      assert.equal((await refused).status(),422);
+      await more.getByRole('alert').waitFor();
+      await more.getByLabel('客户续信',{exact:true}).fill(followup);
       const child = await caseFrom('/cases/'+saved.case_id+'/followup',
         () => button(more,'分析并保存真实续信').click());
       const childTrace = child.run_trace.metadata.relay_pilot;
       report.followup = {input:followup, draft:child.draft, gate:child.quality, trace:childTrace};
       assert.equal(childTrace.bound_order,'RJT-307');
-      assert.equal(childTrace.service_facts[0].key,'product');
+      assert.ok(childTrace.service_facts.length > 0 && childTrace.service_facts.every(f=>f.key==='product'));
       assert.match(child.draft.body,/USB.C/i);
       await page.getByText(followup,{exact:true}).waitFor();
       await shot('04-mail-followup');

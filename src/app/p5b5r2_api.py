@@ -197,6 +197,13 @@ def create(db_path, *, web_directory=None, evidence=None, live_driver=None, revi
             else:
                 if not driver().status_ui().get('enabled'):
                     return JSONResponse(dict(message='本轮付费派发已关闭，已有多轮记录仍可查看。',code='live_closed'),status_code=409)
+                preflight = getattr(driver(), 'validate_followup_ui', None)
+                if preflight is not None:
+                    try:
+                        preflight(parent['run'], current['body'], context_messages=context, subject=current['subject'])
+                    except PermissionError:
+                        return JSONResponse(dict(message='请核对去标识范围及输入长度。尚未派发请求。',
+                                                 code='followup_input_scope'), status_code=422)
                 with identity.open('x',encoding='utf-8') as f:f.write(json.dumps(request,ensure_ascii=False))
                 try:
                     run=driver().generate_followup_ui(parent['run'],current['body'],body.operation_id,context_messages=context,subject=current['subject'])
@@ -229,6 +236,9 @@ def create(db_path, *, web_directory=None, evidence=None, live_driver=None, revi
         result['source_label']=f'已保存真实 {arm} 首次输出 · 合成实验' if c['run'].config.backend=='deepseek_live' else '离线演示记录'
         result['conversation_state']=state.extract()
         result['timeline']=[dict(role=m['role'],body=m['text'],source='source_context_not_delivery_receipt') for m in state.messages]
+        relay_run = c['run'].metadata.get('relay_pilot')
+        if relay_run and relay_run.get('output_issue'):
+            result['source_label'] = '查询记录已保留 · 本次回复需人工补充'
         result['live_dispatch']='EXPLICIT_NEW_MAIL_ONLY'
         followup_allowed = getattr(live_driver, 'followup_allowed', None)
         if followup_allowed is not None:

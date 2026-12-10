@@ -48,7 +48,7 @@ class Command(BaseModel):
         if self.action == "bind" and self.object:
             return dict(object=self.object)
         if self.action == "edit" and self.goal:
-            if self.size and not re.fullmatch(r"[A-Za-z0-9 -]{1,24}|同款|大一码|小一码", self.size):
+            if self.size and not re.fullmatch(r"[A-Za-z0-9 -]{1,24}|[\u3400-\u9fff]{1,12}", self.size):
                 raise ValueError("请填写有效的尺码或「同款」。")
             return dict(goal=self.goal, size=self.size, condition=self.condition)
         if self.action in ("unavailable", "confirm", "human", "withdraw"):

@@ -269,9 +269,22 @@ class Chat:
                     raise Conflict("confirmation expired")
                 prior_intent = scope["intent"] or {}
                 same_goal = payload["goal"] == prior_intent.get("goal")
-                if payload["goal"] not in ("核对换货资格", "核对售后资格", "仅核对库存") and not same_goal:
+                editable_goals = {"核对换货资格": "exchange", "核对售后资格": "return", "仅核对库存": "inventory"}
+                kind = editable_goals.get(payload["goal"])
+                if not same_goal and not kind:
                     raise Conflict("核查事项已变化，请先说明想核对的内容。")
-                scope["intent"] = dict(prior_intent if same_goal else {}, **payload, edited=True)
+                scope_fields = dict(prior_intent) if same_goal else {}
+                if not same_goal and prior_intent.get("service_kind"):
+                    if prior_intent.get("line_id") is None:
+                        raise Conflict("请先选择要核对的商品。")
+                    scope_fields.update(service_kind=kind, line_id=prior_intent["line_id"])
+                size = payload["size"]
+                if size and not (size.isascii() or size in ("同款", "大一码", "小一码")):
+                    order = self.orders.get(state["object"])
+                    line = (order or {}).get("line_services", {}).get(scope_fields.get("line_id"), {})
+                    if not any(row["variant"] == size for row in line.get("availability_records", [])):
+                        raise ValueError("请填写当前商品的规格。")
+                scope["intent"] = dict(scope_fields, **payload, edited=True)
                 self.event(db, session, "customer_action", object=state["object"], text="我已修改这次想先核对的事项。")
                 self.event(db, session, "offer", object=state["object"], route="confirm", revision=state["revision"])
             elif action == "withdraw":
@@ -455,7 +468,7 @@ class Chat:
                 actual["analysis_id"] = trace.get("analysis_id")
                 result = trace.get("decision") or {}
                 actual["route"] = result.get("route") if not trace.get("error") else None
-                actual["intent"] = result.get("intent") or scope["intent"]
+                actual["intent"] = result.get("intent", scope["intent"])
                 if result.get("declared_unavailable") and not actual["material"]:
                     actual["material"] = dict(id=None, status="unavailable")
                 self.event(db, session, "message", author="assistant", object=object_id, text=trace["reply"],

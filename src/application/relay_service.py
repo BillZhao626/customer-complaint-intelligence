@@ -8,18 +8,18 @@ from pydantic import BaseModel, ConfigDict, Field
 from src.application import p7_m2_service_facts as facts
 
 ServiceKind = Literal[
-    "delivery", "return_tracking", "missing", "return", "exchange", "refund_status", "refund_options",
+    "delivery", "return_tracking", "missing", "return", "exchange", "refund_status", "refund_options", "refund_only",
     "inventory", "product", "order", "complaint", "human",
 ]
 REVIEW_NAMES = {
     "delivery": "核对物流异常", "return_tracking": "核对物流异常", "missing": "核查缺件", "return": "核对退货资格",
     "exchange": "核对换货资格", "refund_status": "核查退款进度",
-    "refund_options": "核对售后资格", "complaint": "核查投诉",
+    "refund_options": "核对售后资格", "refund_only": "核对售后资格", "complaint": "核查投诉",
 }
 REVIEW_EN = {
     "delivery": "delivery review", "return_tracking": "return shipment review", "missing": "packing review", "return": "return review",
     "exchange": "exchange review", "refund_status": "refund status review",
-    "refund_options": "after-sales review", "complaint": "complaint review",
+    "refund_options": "after-sales review", "refund_only": "refund options review", "complaint": "complaint review",
 }
 PRODUCT_EN = {
     "BAG": "canvas bag", "TOP": "top", "KNIT": "cardigan", "SHOE": "running shoes",
@@ -34,7 +34,7 @@ ITEM_TERMS = {
     "HEAD": ("headphones", "earphones", "earbud", "earbuds"), "MUG": ("cup", "bottle", "tumbler", "mug"),
     "TOWEL": ("towel", "towels"), "LAMP": ("lamp", "light"), "COFFEE": ("coffee machine",),
 }
-LINE_SCOPED = frozenset(("return", "exchange", "refund_options", "inventory", "product"))
+LINE_SCOPED = frozenset(("return", "exchange", "refund_options", "refund_only", "inventory", "product"))
 VARIANT_EN = {"黑色": "black", "蓝色": "blue", "标准款": "standard"}
 
 
@@ -54,11 +54,11 @@ def english_name(line):
     return PRODUCT_EN.get(line["product_id"], line["name"])
 
 
-def line_for(order, need):
+def line_for(order, need, *, require_item_match=False):
     if need.separate:
         return None
     lines = order["line_items"]
-    if len(lines) == 1:
+    if len(lines) == 1 and not require_item_match:
         return lines[0]
     hint = need.item.strip().casefold()
     if len(hint) < 2:
@@ -80,7 +80,7 @@ def with_scope(order, key, value, zh, en, *, line=None, **fields):
                 line_id=line["line_id"] if line else None, **fields)
 
 
-def delivery(order, *, returning=False):
+def delivery(order):
     scans = order["shipments"]
     descriptions = {
         "pickup": ("已到自提点，尚未签收。", "The parcel is at the pickup point, awaiting collection."),
@@ -101,9 +101,6 @@ def delivery(order, *, returning=False):
         if scan["status"] == "pickup":
             zh = f"最近的出库物流记录（{scan['checked_at']}）：{zh}这条记录无法确认包裹目前是否仍在自提点或已经退回。"
             en = f"Latest outbound scan ({scan['checked_at']}): {en} The record cannot verify if it's still there or was sent back."
-        elif returning:
-            zh += "没有可核实的退回运单记录。"
-            en += " No return-shipment scan is verified."
         return with_scope(order, "delivery", scan["status"], zh, en, as_of=scan["checked_at"],
                           record_ids=[scan["id"]], reverse_scan="unverified")
     if scans:
@@ -187,8 +184,14 @@ def policy(order, line, kind):
         zh, en, state = (f"{name}仍在签收后 {days} 天的{action}核查期内。客服核对商品情况后确认处理结果。",
                          f"The {name_en} is within its {days}-day {action_en} review window, subject to an item check.",
                          "within_window")
+    unknown = []
+    if kind == "return":
+        # The store policy snapshot contains review windows, not return method or fee terms.
+        unknown = ["return_method", "postage", "return_address"]
+        zh += "当前规则未注明寄回方式、地址或运费承担。"
+        en += " This policy does not specify a return method, address or who covers postage."
     return with_scope(order, "eligibility", state, zh, en, line=line, policy_action=action_en,
-                      policy_id=rule["id"] if rule else None)
+                      policy_id=rule["id"] if rule else None, unverified=unknown)
 
 
 def inventory(order, line, variants):
@@ -209,7 +212,8 @@ def inventory(order, line, variants):
         else:
             zh, en, status = f"{variant} 当前无货。", f"{variant} is out of stock.", "unavailable"
         yield with_scope(order, "inventory", status, zh, en, line=line, variant=variant,
-                         as_of=checked["checked_at"] if checked else None)
+                         as_of=checked["checked_at"] if checked else None,
+                         unverified=["order_entry", "restock_date"])
 
 
 def product(order, line):
@@ -230,8 +234,13 @@ def selected_line_fact(order, separate):
 
 
 def tools_for(order, kind, line, variants, *, material=None):
-    if kind in ("delivery", "return_tracking"):
-        return [delivery(order, returning=kind == "return_tracking")]
+    if kind == "delivery":
+        return [delivery(order)]
+    if kind == "return_tracking":
+        reverse = with_scope(order, "delivery", "return_unverified", "目前没有能核实退回包裹是否已收件的记录。",
+                             "The available records cannot confirm whether we received the return.",
+                             tool="return_shipment_status")
+        return [reverse, delivery(order)] if order["shipments"] else [reverse]
     if kind == "refund_status":
         return [refund(order)]
     if kind in ("missing", "order"):
@@ -240,13 +249,13 @@ def tools_for(order, kind, line, variants, *, material=None):
         return [product(order, line)]
     if kind == "inventory":
         return list(inventory(order, line, variants))
-    if kind == "refund_options":
+    if kind == "refund_only":
         return [with_scope(order, "policy", "refund_options_unknown",
                            "现有规则没有说明这件商品是否可不退货直接退款。",
                            "The available policy doesn't say whether a refund without a return applies here.",
                            line=line)]
-    if kind in ("return", "exchange"):
-        checked = policy(order, line, kind)
+    if kind in ("return", "exchange", "refund_options"):
+        checked = policy(order, line, "return" if kind == "refund_options" else kind)
         if material and material["status"] == "received":
             checked["text"] += "已收到这笔订单的照片，照片内容仍待核。"
             checked["text_en"] += " We have the photo; it is pending review."
@@ -254,10 +263,11 @@ def tools_for(order, kind, line, variants, *, material=None):
     return []
 
 
-def serve(order, needs, *, material=None, unavailable=False, human_requested=False):
+def serve(order, needs, *, material=None, unavailable=False, human_requested=False, edited=None):
     findings, offers = [], []
     active = [need for need in needs if need.mode != "declined"]
-    route = dict(route="general", declared_unavailable=unavailable, bound_order=order["id"] if order else None)
+    route = dict(route="general", declared_unavailable=unavailable,
+                 bound_order=order["id"] if order else None, intent=None)
     if human_requested:
         route["route"] = "human"
     if not order:
@@ -266,11 +276,24 @@ def serve(order, needs, *, material=None, unavailable=False, human_requested=Fal
         return findings, route
 
     for need in active:
-        line = line_for(order, need)
-        if need.separate or (need.kind in LINE_SCOPED and not line):
-            findings.append(selected_line_fact(order, need.separate))
+        line = line_for(order, need, require_item_match=need.kind == "complaint")
+        separate_item = need.separate and need.kind not in ("complaint", "human")
+        if separate_item or (need.kind in LINE_SCOPED and not line):
+            findings.append(selected_line_fact(order, separate_item))
             continue
+        edit_matches = bool(edited and edited.get("edited") and line and
+                            edited.get("line_id") == line["line_id"] and edited.get("service_kind") == need.kind)
+        if edit_matches:
+            current_variants = [v for v in need.variants if v.casefold() in need.quote.casefold()]
+            prior_size = [edited["size"]] if edited.get("size") else []
+            condition = need.condition if need.condition and need.condition in need.quote else edited["condition"]
+            need = need.model_copy(update=dict(variants=current_variants or prior_size, condition=condition))
         variants = need.variants
+        if edit_matches:
+            entries = order["line_services"][line["line_id"]]["availability_records"]
+            catalog = {row["variant"].casefold() for row in entries}
+            variants = [v for v in variants if v.casefold() in catalog or
+                        any(v.casefold() == label for label in VARIANT_EN.values())]
         if need.kind == "inventory" and not variants:
             variants = [
                 row["variant"] for row in order["line_services"][line["line_id"]]["availability_records"]
@@ -284,23 +307,23 @@ def serve(order, needs, *, material=None, unavailable=False, human_requested=Fal
         blocked = any(f["value"] in ("closed", "unknown_policy", "outside_window") for f in checked)
         if (need.review_needed or blocked or need.mode == "request"
                 or need.kind in ("missing", "complaint") and need.mode == "problem"):
-            offers.append((need, line))
+            offers.append((need, line, edit_matches))
 
     if route["route"] == "human":
         return findings, route
-    unique = {(n.kind, line["line_id"] if line else None): (n, line) for n, line in offers}
+    unique = {(n.kind, line["line_id"] if line else None): (n, line, changed) for n, line, changed in offers}
     offers = list(unique.values())
     if len(offers) > 1:
-        explicit = [(n, line) for n, line in offers if n.mode == "request"]
+        explicit = [offer for offer in offers if offer[0].mode == "request"]
         if len(explicit) == 1:
             # A reported service issue can explain the requested operation without becoming a second operation.
             offers = explicit
     if len(offers) == 1:
-        need, line = offers[0]
+        need, line, edit_matches = offers[0]
         route.update(route="confirm", intent=dict(
             goal=REVIEW_NAMES[need.kind], service_kind=need.kind, line_id=line["line_id"] if line else None,
             size=need.variants[0] if len(need.variants) == 1 else "",
-            condition=need.condition, edited=False))
+            condition=need.condition, edited=edit_matches))
     elif findings:
         route["route"] = "direct"
     unique_facts = {(f["key"], f["text"], f["line_id"]): f for f in findings}
@@ -315,4 +338,6 @@ def staff_facts(order, intent, material):
     if kind in LINE_SCOPED and line is None:
         return [selected_line_fact(order, False)]
     size = intent.get("size")
+    if kind == "complaint":
+        return [order_contents(order, packing=True, line=line)] if line else []
     return tools_for(order, kind, line, [size] if size else [], material=material)
