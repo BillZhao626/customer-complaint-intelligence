@@ -13,11 +13,13 @@ ServiceKind = Literal[
     "inventory", "product", "order", "complaint", "human",
 ]
 REVIEW_NAMES = {
+    "return_postage": "核查退货运费",
     "delivery": "核对物流异常", "return_tracking": "核对物流异常", "missing": "核查缺件", "return": "核对退货资格",
     "exchange": "核对换货资格", "refund_status": "核查退款进度",
     "refund_options": "核对售后资格", "refund_only": "核对售后资格", "complaint": "核查投诉",
 }
 REVIEW_EN = {
+    "return_postage": "return postage review",
     "delivery": "delivery review", "return_tracking": "return shipment review", "missing": "packing review", "return": "return review",
     "exchange": "exchange review", "refund_status": "refund status review",
     "refund_options": "after-sales review", "refund_only": "refund options review", "complaint": "complaint review",
@@ -33,11 +35,15 @@ ITEM_TERMS = {
     "SHOE": ("shoe", "shoes", "trainer", "trainers", "sneaker", "sneakers"),
     "PANT": ("pants", "trousers"), "GLASS": ("container", "盒盖", "lid"),
     "HEAD": ("headphones", "earphones", "earbud", "earbuds"), "MUG": ("cup", "bottle", "tumbler", "mug"),
-    "TOWEL": ("towel", "towels", "毛巾"), "LAMP": ("lamp", "light"), "COFFEE": ("coffee machine",),
+    "TOWEL": ("towel", "towels", "毛巾", "浴巾"), "LAMP": ("lamp", "light"), "COFFEE": ("coffee machine",),
 }
 LINE_SCOPED = frozenset(("return", "exchange", "refund_only", "inventory", "product"))
 RETURN_SCOPED = frozenset(("return", "return_tracking", "return_postage", "refund_status"))
 RETURN_REFERENCE = re.compile(r"(?<![A-Za-z0-9-])RA-[A-Z0-9]+(?![A-Za-z0-9-])", re.I | re.ASCII)
+EXCLUDED_RETURN = re.compile(
+    r"(?:\b(?:ignore|skip|do not check|don['’]t check)\s+(?:return\s+)?|(?:别|不用|不必|不要)(?:再)?(?:查|核查|核对|处理)\s*)"
+    r"(RA-[A-Z0-9]+)(?![A-Z0-9-])", re.I,
+)
 VARIANT_EN = {"黑色": "black", "蓝色": "blue", "标准款": "standard"}
 
 
@@ -57,6 +63,13 @@ def english_name(line):
     return PRODUCT_EN.get(line["product_id"], line["name"])
 
 
+def names_line(text, line):
+    return line["name"].casefold() in text.casefold() or any(
+        re.search(rf"(?<![A-Za-z]){re.escape(word)}(?![A-Za-z])", text, re.I)
+        for word in (english_name(line), *ITEM_TERMS.get(line["product_id"], ()))
+    )
+
+
 def line_for(order, need, *, require_item_match=False):
     if need.separate:
         return None
@@ -67,14 +80,7 @@ def line_for(order, need, *, require_item_match=False):
     if len(hint) < 2:
         return None
 
-    def matches(line):
-        name = line["name"].casefold()
-        return (hint in name or name in hint or any(
-            re.search(rf"(?<![a-z]){re.escape(word)}(?![a-z])", hint)
-            for word in (english_name(line), *ITEM_TERMS.get(line["product_id"], ()))
-        ))
-
-    found = [line for line in lines if matches(line)]
+    found = [line for line in lines if hint in line["name"].casefold() or names_line(hint, line)]
     return found[0] if len(found) == 1 else None
 
 
@@ -144,6 +150,8 @@ def order_contents(order, *, packing=False, line=None):
 
 def refund(order, *, line=None, return_record=None):
     rows = order["refunds"]
+    confirmed_intake = bool(return_record and any(event["status"] == "warehouse_received"
+                                                   for event in return_record["events"]))
     if return_record:
         rows = [row for row in rows if row.get("return_id") == return_record["id"]]
     elif line and len(order["line_items"]) > 1:
@@ -154,7 +162,9 @@ def refund(order, *, line=None, return_record=None):
         if return_record:
             return with_scope(order, "refund", "unknown", "这笔退货暂时没有关联的退款记录。",
                               "I couldn't find a refund linked to this return.", line=line,
-                              return_id=return_record["id"], record_ids=[])
+                              return_id=return_record["id"], record_ids=[],
+                              warehouse_receipt_confirmed=confirmed_intake,
+                              unverified=[] if confirmed_intake else ["reverse_receipt"])
         return with_scope(order, "refund", "unknown", "这笔订单暂时查不到退款记录。",
                           "I couldn't find a refund record for this order.", record_ids=[])
     zh_status = {"awaiting_return": "尚未发起，记录仍在等待退回商品",
@@ -172,6 +182,8 @@ def refund(order, *, line=None, return_record=None):
     if return_record:
         zh.append("退款记录无法核实款项实际到账。")
         en.append("The refund record cannot verify a bank deposit.")
+        if not confirmed_intake:
+            unknown.append("reverse_receipt")
     else:
         zh.append("这条记录无法核实退件签收或支付渠道实际到账。")
         en.append("The refund record cannot verify return delivery or when funds appear in your account.")
@@ -179,7 +191,8 @@ def refund(order, *, line=None, return_record=None):
     return with_scope(order, "refund", rows[0]["status"] if len(rows) == 1 else "multiple",
                       " ".join(zh), " ".join(en), line=line if return_record else None,
                       return_id=return_record["id"] if return_record else None,
-                      record_ids=[r["id"] for r in rows], unverified=unknown)
+                      record_ids=[r["id"] for r in rows], refund_cents=[r["amount_cents"] for r in rows],
+                      warehouse_receipt_confirmed=confirmed_intake, unverified=unknown)
 
 
 def return_tracking(order, line, record):
@@ -206,6 +219,7 @@ def return_tracking(order, line, record):
     }[event["status"]]
     return with_scope(order, "delivery", event["status"], zh, en, line=line, tool="return_shipment_status",
                       as_of=stamp, return_id=record["id"], record_ids=[event["id"]],
+                      warehouse_receipt_confirmed=intake is not None,
                       unverified=[] if intake else ["reverse_receipt"])
 
 
@@ -240,6 +254,7 @@ def return_postage(order, line, record):
                       f"退货费用记录列明的寄回运费：{'、'.join(amounts)}。{zh_payer}",
                       f"Store records show return postage of {', '.join(amounts)}. {en_payer}".strip(), line=line,
                       tool="get_return_postage", return_id=record["id"], record_ids=[row["id"] for row in charges],
+                      postage_cents=[row["amount_cents"] for row in charges],
                       as_of=charges[0]["posted_on"], unverified=["bank_debit", "other_charges"])
 
 
@@ -317,6 +332,12 @@ def selected_line_fact(order, separate):
                       f"This order contains {en}. Which item should I check?")
 
 
+def select_return_fact(order, line):
+    return with_scope(order, "order", "select_return",
+        "请确认要核对的退货编号。",
+        "Which return reference should I check?", line=line)
+
+
 def tools_for(order, kind, line, variants, *, material=None, return_record=None):
     if kind == "delivery":
         return [delivery(order)]
@@ -362,11 +383,15 @@ def serve(order, needs, *, material=None, unavailable=False, human_requested=Fal
           current_text=None, service_complaint_quotes=()):
     findings, offers = [], []
     active = [need for need in needs if need.mode != "declined"]
+    excluded = {ref.upper() for need in needs if need.mode == "declined" and need.kind in RETURN_SCOPED
+                for ref in RETURN_REFERENCE.findall(need.quote)}
+    excluded.update(ref.upper() for ref in EXCLUDED_RETURN.findall(current_text or ""))
     route = dict(route="general", declared_unavailable=unavailable,
                  bound_order=order["id"] if order else None, intent=None)
     if human_requested:
         route["route"] = "human"
-        if edited and edited.get("edited") and all(n.kind in ("human", edited.get("service_kind")) for n in active):
+        if (edited and edited.get("edited") and all(n.kind in ("human", edited.get("service_kind")) for n in active)
+                and not (edited.get("return_id") and any(n.kind in RETURN_SCOPED for n in active))):
             route["intent"] = edited
     if not order:
         if route["route"] != "human" and any(n.kind not in ("human", "complaint") for n in active):
@@ -379,34 +404,54 @@ def serve(order, needs, *, material=None, unavailable=False, human_requested=Fal
             need.quote in q or q in need.quote for q in service_complaint_quotes)
         separate_item = need.separate and need.kind != "human" and not service_complaint
         records = order.get("returns", []) if need.kind in RETURN_SCOPED else []
-        if separate_item or (not line and (need.kind in LINE_SCOPED or (records and need.item))):
+        current = current_text or need.quote
+        inactive_refs = excluded | {ref.upper() for ref in EXCLUDED_RETURN.findall(current)}
+        competing_lines = False
+        if records and len(order["line_items"]) > 1 and not separate_item:
+            lines = order["line_items"]
+            mentioned = [item for item in lines if names_line(need.quote, item)]
+            if not mentioned:
+                mentioned = [item for item in lines if names_line(current, item)]
+            if len(mentioned) == 1:
+                line = mentioned[0]
+            competing_lines = len(mentioned) > 1 and line not in mentioned
+        if separate_item:
             findings.append(selected_line_fact(order, separate_item))
             continue
-        scoped = [row for row in records if not line or row["line_id"] == line["line_id"]]
-        current = current_text or need.quote
-        references = {ref.upper() for ref in RETURN_REFERENCE.findall(current)} if need.kind in RETURN_SCOPED else set()
-        matched = [row for row in records if re.search(
-            rf"(?<![A-Za-z0-9-]){re.escape(row['id'])}(?![A-Za-z0-9-])", current, re.I)]
-        if references - {row["id"].upper() for row in matched}:
-            findings.append(with_scope(order, "order", "select_return",
-                "这笔订单没有与该退货编号相符的记录，请核对退货编号。",
-                "I couldn't match that return reference to this order. Which return reference should I check?", line=line))
+        references = ({ref.upper() for ref in RETURN_REFERENCE.findall(need.quote)}
+                      if need.kind in RETURN_SCOPED else set())
+        if need.kind in RETURN_SCOPED:
+            explicit = references - inactive_refs
+            available = [row for row in records if row["id"].upper() not in inactive_refs]
+            mentioned_refs = {ref.upper() for ref in RETURN_REFERENCE.findall(current)}
+            matched = [row for row in available if row["id"].upper() in explicit]
+            if (explicit - {row["id"].upper() for row in matched}
+                    or (not explicit and mentioned_refs - inactive_refs)
+                    or (references and not explicit)):
+                findings.append(select_return_fact(order, line))
+                continue
+        else:
+            matched, available = [], records
+        if not line and len(matched) == 1:
+            line = next(item for item in order["line_items"] if item["line_id"] == matched[0]["line_id"])
+        if (competing_lines and not matched) or (not line and (need.kind in LINE_SCOPED or (records and need.item))):
+            findings.append(selected_line_fact(order, False))
             continue
+        scoped = [row for row in available if not line or row["line_id"] == line["line_id"]]
         prior = edited.get("return_id") if edited and edited.get("service_kind") == need.kind else None
         selected = matched or [row for row in scoped if row["id"] == prior] or scoped
         if any(row not in scoped for row in matched):
             findings.append(selected_line_fact(order, False))
             continue
         if len(selected) > 1:
-            findings.append(with_scope(order, "order", "select_return",
-                "这笔订单有多条退货记录，需要确认您问的是哪个退货编号。",
-                "This order has more than one return. Which return reference should I check?", line=line))
+            findings.append(select_return_fact(order, line))
             continue
         return_record = selected[0] if selected else None
         if return_record and not line:
             line = next(item for item in order["line_items"] if item["line_id"] == return_record["line_id"])
         edit_matches = bool(edited and edited.get("edited") and line and
-                            edited.get("line_id") == line["line_id"] and edited.get("service_kind") == need.kind)
+                            edited.get("line_id") == line["line_id"] and edited.get("service_kind") == need.kind
+                            and edited.get("return_id") == (return_record["id"] if return_record else None))
         if edit_matches:
             latest = current_text or need.quote
             current_variants = [v for v in need.variants if re.search(
@@ -414,6 +459,8 @@ def serve(order, needs, *, material=None, unavailable=False, human_requested=Fal
             prior_size = [edited["size"]] if edited.get("size") else []
             condition = need.condition if need.condition and need.condition in latest else edited["condition"]
             need = need.model_copy(update=dict(variants=current_variants or prior_size, condition=condition))
+            if human_requested:
+                route["intent"] = dict(edited, condition=condition)
         variants = need.variants
         if edit_matches:
             entries = order["line_services"][line["line_id"]]["availability_records"]
@@ -430,7 +477,7 @@ def serve(order, needs, *, material=None, unavailable=False, human_requested=Fal
         findings.extend(checked)
         if need.kind not in REVIEW_NAMES:
             continue
-        if return_record and need.kind == "return":
+        if return_record and need.kind == "return" and not need.review_needed:
             continue
         blocked = any(f["value"] in ("closed", "unknown_policy", "outside_window") for f in checked)
         if (need.review_needed or blocked or need.mode == "request"

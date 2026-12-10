@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from src.application.product_quality import dangerous_instruction, visible
 from src.application.relay_service import Need, REVIEW_EN, english_name
 
-BUILD = "relay-p1-service-16"
+BUILD = "relay-p1-service-17"
 Polarity = Literal["positive", "negative", "neutral", "mixed", "unknown"]
 SOURCES = {
     "product": "product issue", "shipping": "delivery/logistics issue", "after_sales": "refund/exchange process issue",
@@ -50,6 +50,7 @@ REWRITE_GUIDANCE = {
     "unsupported_order_entry": "Report the inventory record. Checkout and future restock have not been verified.",
     "unsupported_reverse_status": "Report the last recorded scan. State warehouse receipt only with an intake record.",
     "unsupported_postage_debit": "Report the store's return postage record. Do not identify an unverified bank statement entry.",
+    "misattributed_amount": "Use the recorded postage amount and the separately recorded refund amount for their own purposes.",
     "repeated_order_request": "The order is already linked. Remove the request for its number and answer with the facts available.",
     "unsupported_followup": "Provide the verified answer and the material unknown. End there. Omit requests, referrals and future promises.",
 }
@@ -103,6 +104,7 @@ get money back without returning it. return/exchange = ask or request the corres
 service, inventory = stock (use exact variants), product = specifications/care, order = purchased items, complaint = report
 about service or product that the customer wants looked into, human = asks for a person. Thanks alone needs no tool.
 For each need, set item to a short literal quote if identified and separate=true only if this is a separate item from the bound order.
+If a return reference is named, quote it with the specific request that refers to it. Mark explicitly excluded references as declined.
 A refund progress question about a returned parcel is not an outbound delivery or a new exchange. Set condition to a literal
 customer phrase or empty. Use review_needed only where an unresolved problem calls for a support check, not for a straightforward
 question, praise or a request to hold off. If the customer just asks what options exist, mark question, never request.
@@ -313,6 +315,22 @@ def amounts(text):
     return {(token[0].replace("￥", "¥"), Decimal(token[1:].strip())) for token in MONEY.findall(text)}
 
 
+def misattributed_amount(reply, facts):
+    for field, label in (
+        ("postage_cents", r"(?:退(?:货|件)运费|return (?:postage|shipping(?: fee| charge)?))"),
+        ("refund_cents", r"(?:退款|refund)"),
+    ):
+        allowed = {("¥", Decimal(cents) / 100) for fact in facts for cents in fact.get(field, ())}
+        if not allowed:
+            continue
+        before = rf"{label}\s*(?:(?:为|是|共|of|is|was|totals?|[:：])\s*)?({MONEY.pattern})"
+        after = rf"({MONEY.pattern})\s*(?:的\s*|\s+){label}\b"
+        for first, second in re.findall(rf"(?:{before})|(?:{after})", reply, re.I):
+            if not amounts(first or second).issubset(allowed):
+                return True
+    return False
+
+
 def stop_reason(reply, turns, facts, *, route=None, channel="chat"):
     if not reply.strip() or len(reply) > 2400:
         return "empty_or_overlong"
@@ -330,6 +348,11 @@ def stop_reason(reply, turns, facts, *, route=None, channel="chat"):
                      r"|(?:reply|share).{0,45}(?:so|and) (?:I|we|a support colleague) can (?:check|look|note|verify)",
                      reply, re.I):
             return "unsupported_followup"
+    if channel == "email" and route and clarification_for(facts, route) == "identify_return" and re.search(
+            r"(?:请|麻烦|烦请).{0,15}(?:拍照|照片|截图|电话|邮箱地址|订单号)|"
+            r"\b(?:please|could you)\s+(?:send|provide|share|give|upload)\b.{0,30}"
+            r"\b(?:photos?|screenshots?|phone number|email address|order number)\b", reply, re.I):
+        return "unsupported_followup"
     if channel == "email" and re.search(r"(?:点击|点按).{0,15}(?:核查|登记|选择)|click.{0,25}(?:below|confirm|button)", reply, re.I):
         return "invented_channel"
     if any(f["key"] == "eligibility" and (f["value"] != "within_window"
@@ -345,12 +368,20 @@ def stop_reason(reply, turns, facts, *, route=None, channel="chat"):
             r"(?:商家|仓库|我们)(?:已经|已|还未|未|尚未)(?:收到了?|签收|入库).{0,8}(?:退件|退回|寄回)|"
             r"(?:退件|退回的包裹)(?:已经|已|还未|未|尚未)(?:入库|由仓库签收)"):
         return "unsupported_reverse_status"
+    if any(f.get("warehouse_receipt_confirmed") for f in facts) and asserts_capability(reply,
+            r"(?:we|the warehouse|the store) (?:haven.t|hasn.t|have not|has not) (?:yet )?received (?:your|the) return|"
+            r"(?:仓库|商家|我们)(?:还没|尚未|没有|未)(?:收到|签收|登记入库).{0,10}(?:退件|退货|寄回)"):
+        return "unsupported_reverse_status"
     if "bank_debit" in unknown and asserts_capability(reply,
             r"(?:已经|已)(?:从|在)(?:您的?|你(?:的)?)?(?:银行卡|信用卡|账户)[^。！？;；\n]{0,12}(?:扣除|扣款)|"
             r"账单(?:上|里|里的)[^。！？;；\n，,]{0,16}(?:费用|扣款|款项|这笔|那笔)(?:就是|是)退货运费|"
+            r"\b(?:line|entry|charge|amount) (?:on|in) (?:your|the) (?:(?:bank|card) )?statement "
+            r"(?:is|was|represents) (?:a |the )?return postage|"
             r"(?:your (?:card|bank account) (?:was|has been) (?:charged|debited)|"
             r"(?:we|the store) (?:have )?(?:charged|debited) your (?:card|bank account))"):
         return "unsupported_postage_debit"
+    if misattributed_amount(reply, facts):
+        return "misattributed_amount"
     if route and route.get("bound_order") and not any(f["value"] in ("separate_item", "select_item") for f in facts):
         if re.search(r"(?:请|麻烦|方便).{0,18}(?:提供|告诉|回复|发一下).{0,12}(?:订单号|订单编号)"
                      r"|\b(?:please|could you|can you)\s+(?:reply with|share|send|provide|confirm)\b.{0,45}\b"

@@ -128,13 +128,17 @@ class RelayStore(Mapping):
                 WHERE order_id=? ORDER BY checked_at DESC,id""", (order_id,))]
             parcels = [dict(item) for item in db.execute("""SELECT shipment_id,line_id,quantity
                 FROM store_shipment_items WHERE order_id=? ORDER BY shipment_id,line_id""", (order_id,))]
-            refunds = [dict(item) for item in db.execute("""SELECT id,amount_cents,status,updated_at,return_id
-                FROM store_refunds WHERE order_id=? ORDER BY updated_at DESC,id""", (order_id,))]
+            refunds = [dict(item) for item in db.execute("""SELECT f.id,f.amount_cents,f.status,f.updated_at,f.return_id
+                FROM store_refunds f WHERE f.order_id=? AND (f.return_id IS NULL OR EXISTS (
+                    SELECT 1 FROM store_return_authorizations a WHERE a.id=f.return_id AND a.order_id=f.order_id
+                )) ORDER BY f.updated_at DESC,f.id""", (order_id,))]
             returns = [dict(record) for record in db.execute("""SELECT *
                 FROM store_return_authorizations WHERE order_id=? ORDER BY authorized_on DESC,id""", (order_id,))]
             for record in returns:
                 record["events"] = [dict(event) for event in db.execute("""SELECT id,status,occurred_on
-                    FROM store_return_events WHERE return_id=? ORDER BY occurred_on DESC,id""", (record["id"],))]
+                    FROM store_return_events WHERE return_id=? ORDER BY occurred_on DESC,
+                    CASE status WHEN 'warehouse_received' THEN 0 WHEN 'carrier_delivered' THEN 1 ELSE 2 END,id""",
+                    (record["id"],))]
                 record["postage"] = [dict(charge) for charge in db.execute("""SELECT id,amount_cents,posted_on
                     FROM store_return_postage WHERE return_id=? ORDER BY posted_on DESC,id""", (record["id"],))]
         order = dict(row)

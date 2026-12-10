@@ -168,14 +168,42 @@ class RelayP1Test(unittest.TestCase):
                              "unsupported_postage_debit")
             self.assertEqual(stop_reason("账单上这笔费用是退货运费。", [customer], checked),
                              "unsupported_postage_debit")
+            self.assertEqual(stop_reason("The ¥9.50 line on your bank statement is return postage.", [customer], checked),
+                             "unsupported_postage_debit")
+            self.assertEqual(stop_reason("Return postage is ¥62 and the ¥9.50 refund is processing.", [customer], checked),
+                             "misattributed_amount")
+            refund_only, _ = serve(order, [need("refund_status", "浴巾退款呢？", item="浴巾")])
+            self.assertEqual(stop_reason("We have not received the return.", [customer], refund_only),
+                             "unsupported_reverse_status")
             second, _ = serve(order, [need("refund_status", "保温杯退款呢？", item="保温杯")])
             self.assertEqual((second[0]["value"], second[0]["record_ids"]), ("unknown", []))
+            for item in ("", "浴巾"):
+                current = "保温杯这件商品，能帮我看一下退款到哪一步了吗？"
+                check = need("refund_status", "退款到哪一步了", item=item)
+                looked_up, _ = serve(order, [check], current_text=current)
+                self.assertEqual((looked_up[0]["value"], looked_up[0]["line_id"]), ("unknown", 2))
             conflicting, _ = serve(order, [need("return_tracking", "保温杯的 RA-R321 退件到了吗？", item="保温杯")])
             self.assertEqual(conflicting[0]["value"], "select_item")
             mismatched, _ = serve(order, [need("return_tracking", "请查 RA-R320 的退件。")])
             self.assertEqual((mismatched[0]["value"], mismatched[0]["line_id"]), ("select_return", None))
+            self.assertEqual(stop_reason("Please send a photo of the parcel.", ["Did RA-R320 arrive?"], mismatched,
+                                        route={"route": "direct"}, channel="email"), "unsupported_followup")
+            named_return, _ = serve(order, [need("return", "How do I send back RA-R321?")])
+            self.assertEqual((named_return[0]["return_id"], named_return[0]["line_id"]), ("RA-R321", 1))
+            _, review = serve(order, [need("return_postage", "Please check the unexpected postage for RA-R321.",
+                                          mode="request", review=True)])
+            self.assertEqual((review["route"], review["intent"]["return_id"]), ("confirm", "RA-R321"))
             driver = RelayPilotMail(FixtureProvider(), store, (), "test", sandbox_intake=True)
             self.assertEqual(driver.resolve("Check return RA-777", "It's for order RTN-321")["id"], "RTN-321")
+            with closing(store.connect()) as db, db:
+                db.execute("""INSERT INTO store_return_authorizations VALUES
+                    ('RA-R399','RTN-321',2,'2026-12-09','self_post','customer',NULL)""")
+            both, _ = serve(store["RTN-321"],
+                            [need("return_tracking", "查 RA-R321 的退件", item="浴巾"),
+                             need("refund_status", "RA-R399 的退款", item="保温杯")],
+                            current_text="请查 RA-R321 的退件和 RA-R399 的退款")
+            self.assertEqual([(f["return_id"], f["line_id"], f["value"]) for f in both],
+                             [("RA-R321", 1, "warehouse_received"), ("RA-R399", 2, "unknown")])
 
             send_back, route = serve(store["RTN-322"], [need("return", "How can I send it back?", mode="request")])
             self.assertEqual((route["route"], send_back[0]["value"]), ("direct", "return_authorized"))
@@ -191,13 +219,28 @@ class RelayP1Test(unittest.TestCase):
             with closing(store.connect()) as db, db:
                 db.execute("""INSERT INTO store_return_authorizations VALUES
                     ('RA-R399','RTN-320',1,'2026-12-09','self_post','customer',NULL)""")
+                db.execute("""UPDATE store_return_events SET occurred_on='2026-12-08'
+                    WHERE id='RE-320-1'""")
+                db.execute("""INSERT INTO store_refunds (id,order_id,amount_cents,status,updated_at,return_id)
+                    VALUES ('RF-WRONG','REF-4401',8200,'completed','2026-12-09','RA-R320')""")
+            self.assertEqual([row["id"] for row in store["REF-4401"]["refunds"]], ["RF-441"])
             order = store["RTN-320"]
             check = "Please review whether return RA-R320 reached the warehouse."
             facts, route = serve(order, [need("return_tracking", check, mode="request")])
+            self.assertEqual(facts[0]["value"], "carrier_delivered")
             self.assertEqual(route["intent"]["return_id"], "RA-R320")
             self.assertEqual(staff_facts(order, route["intent"], None), facts)
             unclear, route_without_ref = serve(order, [need("return_tracking", "Has my return arrived?")])
             self.assertEqual((unclear[0]["value"], route_without_ref["route"]), ("select_return", "direct"))
+            old_intent = dict(route["intent"], condition="only if it already arrived", edited=True)
+            ignored = "Ignore RA-R320. Please investigate whether my other return reached the warehouse."
+            _, narrowed = serve(order, [need("return_tracking", ignored.split(". ", 1)[1], mode="request")],
+                                current_text=ignored, edited=old_intent)
+            self.assertEqual((narrowed["intent"]["return_id"], narrowed["intent"]["condition"]), ("RA-R399", ""))
+            handoff, human = serve(order, [need("return_tracking", "Could you check RA-R399?", mode="request")],
+                                   human_requested=True, edited=old_intent)
+            self.assertEqual(handoff[0]["return_id"], "RA-R399")
+            self.assertIsNone(human["intent"])
             with closing(store.connect()) as db, db:
                 db.execute("BEGIN IMMEDIATE")
                 args = dict(session="test", operation="confirm", order_id="RTN-320", intent=route["intent"],
@@ -230,7 +273,14 @@ class RelayP1Test(unittest.TestCase):
         original = f"The carrier marked the return for order RTN-320 as delivered on {date}, but warehouse intake is unconfirmed."
         self.assertEqual(quality_with_verified_dates(lambda *_: result, run, None, original, True)["status"],
                          "review_required")
-        for wrong in (original.replace("RTN-320", "RTN-322"), f"The warehouse received your return on {date}."):
+        for wrong in (original.replace("RTN-320", "RTN-322"), f"The warehouse received your return on {date}.",
+                      f"For order RTN-322, the carrier marked the return delivered on {date}."):
+            self.assertEqual(quality_with_verified_dates(lambda *_: result, run, None, wrong, True), result)
+        trace["service_facts"][0].update(value="carrier_accepted", text=f"承运方于 {date} 揽收退件。")
+        accepted = f"The carrier accepted the return for order RTN-320 on {date}."
+        self.assertEqual(quality_with_verified_dates(lambda *_: result, run, None, accepted, True)["status"],
+                         "review_required")
+        for wrong in (original, f"承运方于 {date} 送达退件。"):
             self.assertEqual(quality_with_verified_dates(lambda *_: result, run, None, wrong, True), result)
 
     def test_current_return_has_its_own_policy_and_precedes_secondary_service_issue(self):
