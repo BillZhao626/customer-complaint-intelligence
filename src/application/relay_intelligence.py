@@ -305,7 +305,8 @@ def stop_reason(reply, turns, facts, *, route=None, channel="chat"):
     if channel == "email" and route and not clarification_for(facts, route):
         if re.search(r"\b(?:please|could you)\s+(?:reply|provide|share|send|tell|check)\b"
                      r"|\bif (?:you can|you.d like|you would like)\b.{0,70}\b(?:reply|share|tell me|let me know)\b"
-                     r"|(?:麻烦|请|需要您|可以回信).{0,12}(?:回复|回信|再提供|补充|告知|提供|核对)"
+                     r"|(?:麻烦|(?<![申邀])请(?!求)|需要您|可以回信)[^。！？;；\n，,]{0,12}"
+                     r"(?:回复|回信|再提供|补充|告知|提供|核对)"
                      r"|(?:reply|share).{0,45}(?:so|and) (?:I|we|a support colleague) can (?:check|look|note|verify)",
                      reply, re.I):
             return "unsupported_followup"
@@ -318,7 +319,8 @@ def stop_reason(reply, turns, facts, *, route=None, channel="chat"):
     unknown = {value for fact in facts for value in fact.get("unverified", [])}
     if "reverse_receipt" in unknown and asserts_capability(reply,
             r"(?:还|仍|并)?(?:没|没有|未)(?:被)?退回|(?:it|the parcel) (?:hasn.t|has not) (?:gone|been sent) back|"
-            r"(?:it|the parcel) (?:is|must be) still (?:there|at the pickup point)|(?:we|the store) (?:have received|received) the return"):
+            r"(?:it|the parcel) (?:is|must be) still (?:there|at the pickup point)|"
+            r"(?:we|the store) (?:have received|received|haven.t received|have not received) (?:your|the) return"):
         return "unsupported_reverse_status"
     if route and route.get("bound_order") and not any(f["value"] in ("separate_item", "select_item") for f in facts):
         if re.search(r"(?:请|麻烦|方便).{0,18}(?:提供|告诉|回复|发一下).{0,12}(?:订单号|订单编号)"

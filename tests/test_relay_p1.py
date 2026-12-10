@@ -106,6 +106,9 @@ class RelayP1Test(unittest.TestCase):
         observed = "I can't verify from the order record whether a shipping notification was sent or when one will arrive."
         self.assertEqual(quality_with_verified_dates(lambda *_: previous, run, None, observed, True)["status"],
                          "review_required")
+        for promise in ("I can't confirm the shipping email was sent, but I do know when it will arrive: tomorrow.",
+                        uncertainty.removesuffix(".") + ": tomorrow."):
+            self.assertEqual(quality_with_verified_dates(lambda *_: previous, run, None, promise, True), previous)
 
     def test_scoped_email_avoids_collecting_unusable_details(self):
         fact = dict(key="refund", value="unknown", text="No refund record.")
@@ -114,6 +117,24 @@ class RelayP1Test(unittest.TestCase):
                          "unsupported_followup")
         self.assertIsNone(stop_reason("Could you provide the order reference?", ["Could you check the charge?"],
                                     [], route={"route":"bind"}, channel="email"))
+        route = {"route": "direct", "bound_order": "RJT-314"}
+        self.assertIsNone(stop_reason("我没有查到退款申请，因此无法核对款项是否到账。",
+                                     ["查一下退款"], [fact], route=route, channel="email"))
+        self.assertEqual(stop_reason("请回信提供付款信息。", ["查一下退款"], [fact], route=route, channel="email"),
+                         "unsupported_followup")
+
+    def test_reverse_scan_uncertainty_without_single_pickup(self):
+        with TemporaryDirectory() as tmp:
+            store = RelayStore(Path(tmp)/"store.sqlite3")
+            for order_id in ("RJT-307", "RJT-306", "RJT-304", "BAG-1027"):
+                with self.subTest(order=order_id):
+                    customer = "Did you already receive my return?"
+                    facts, route = serve(store[order_id], [need("return_tracking", customer)])
+                    self.assertIsNone(stop_reason(facts[0]["text_en"], [customer], facts, route=route))
+                    self.assertEqual(stop_reason("We received your return.", [customer], facts, route=route),
+                                     "unsupported_reverse_status")
+                    self.assertEqual(stop_reason("We have not received the return.", [customer], facts, route=route),
+                                     "unsupported_reverse_status")
 
     def test_outbound_date_cannot_verify_return_receipt(self):
         finding=dict(code="unverified_contact_channel", quote="2026-12-08", severity="block")

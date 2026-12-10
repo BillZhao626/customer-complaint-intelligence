@@ -109,7 +109,8 @@ def delivery(order):
         return with_scope(order, "delivery", "multiple",
                           " ".join(f"包裹 {i}：{v[0]}" for i, v in enumerate(status_rows, 1)),
                           " ".join(f"Parcel {i}: {v[1]}" for i, v in enumerate(status_rows, 1)),
-                          record_ids=[scan["id"] for scan in scans])
+                          record_ids=[scan["id"] for scan in scans], reverse_scan="unverified",
+                          unverified=["reverse_receipt", "arrival_date", "shipping_notification"])
     en = {"processing": "The order is being prepared and has not shipped.",
           "cancelled": "The order record shows it was cancelled."}
     return with_scope(order, "delivery", order["status"], order["delivery"],
@@ -239,7 +240,7 @@ def tools_for(order, kind, line, variants, *, material=None):
     if kind == "return_tracking":
         reverse = with_scope(order, "delivery", "return_unverified", "目前没有能核实退回包裹是否已收件的记录。",
                              "The available records cannot confirm whether we received the return.",
-                             tool="return_shipment_status")
+                             tool="return_shipment_status", reverse_scan="unverified", unverified=["reverse_receipt"])
         return [reverse, delivery(order)] if any(s["status"] == "pickup" for s in order["shipments"]) else [reverse]
     if kind in ("refund_status", "refund_options"):
         checked = [refund(order)]

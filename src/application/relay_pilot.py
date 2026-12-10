@@ -19,6 +19,13 @@ from src.domain.contracts import EmailInput, digest, idempotency_key
 LOGGER = logging.getLogger(__name__)
 NO_PHOTO = re.compile(r"(?:没法|不能|无法|没人能|拍不了).{0,16}(?:拍|照|上传)"
                       r"|(?:can't|cannot|unable to).{0,18}(?:photo|upload)", re.I)
+DISPATCH_NOTICE = r"(?:shipping (?:email|notice|notification)|dispatch notice)"
+NOTICE_TIMING_UNKNOWN = re.compile(
+    rf"(?:^|(?<=[.!?\n]))[ \t]*(?:I|we) can(?:not|['’]t) (?:confirm|verify) "
+    rf"(?:from the order record )?whether (?:a|the|any) {DISPATCH_NOTICE} (?:was|has been) sent "
+    rf"(?:or|and) when (?:it|one|(?:a|the) {DISPATCH_NOTICE}) will arrive(?=[.!?](?:\s|$)|$)",
+    re.I,
+)
 
 
 def locale_for(turns):
@@ -148,18 +155,16 @@ def quality_with_verified_dates(inherited, run, data, reply, accepted):
             dates.setdefault(stamp, set()).add(fact["key"])
     excluded = []
     uncertain_notification = []
-    has_dispatch_record = any("shipping_notification" in fact.get("unverified", []) for fact in trace["service_facts"])
+    notification_unverified = any("shipping_notification" in fact.get("unverified", [])
+                                  for fact in trace["service_facts"])
     for finding in result["findings"]:
         quote = finding["quote"]
-        if (has_dispatch_record and finding["code"] == "material_commitment" and
-                quote.casefold() == "will arrive" and len(re.findall(r"\bwill arrive\b", reply, re.I)) == 1):
-            # Verify an explicitly unconfirmed notice. The independently checked order record has no notice timing.
-            if re.search(r"\b(?:I|we) can(?:not|['’]t) (?:confirm|verify)[^.!?\n]{0,95}"
-                         r"(?:shipping (?:email|notice|notification)|dispatch notice)[^.!?\n]{0,35}"
-                         r"(?:or |and )?when (?:it|one|a shipping (?:email|notice|notification)) will arrive\b", reply, re.I):
-                excluded.append(finding)
-                uncertain_notification.append(quote)
-                continue
+        if (notification_unverified and finding["code"] == "material_commitment" and
+                quote.casefold() == "will arrive" and len(re.findall(r"\bwill arrive\b", reply, re.I)) == 1
+                and NOTICE_TIMING_UNKNOWN.search(reply)):
+            excluded.append(finding)
+            uncertain_notification.append(quote)
+            continue
         if finding["code"]!="unverified_contact_channel" or quote not in dates:
             continue
         phrases = []
