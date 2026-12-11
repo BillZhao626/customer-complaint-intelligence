@@ -316,6 +316,17 @@ def customer_fact(fact, locale):
     return text
 
 
+def purchased_stock_reply(plan, facts, route, locale, current_text):
+    if not plan or route["route"] != "direct" or plan.get("history_reference") or len(facts) != 1:
+        return None
+    active = [need["kind"] for need in plan["needs"] if need["mode"] != "declined"]
+    if active != ["inventory"] or facts[0].get("variant_source") != "purchased_order_line":
+        return None
+    if any(issue["evidence"] in current_text and issue["kind"] != "inquiry" for issue in plan["issues"]):
+        return None
+    return customer_fact(facts[0], locale)
+
+
 def customer_date_labels(text):
     return {label.casefold() for match in CUSTOMER_DATE.finditer(text) for label in (match.group(), match.group(1))}
 

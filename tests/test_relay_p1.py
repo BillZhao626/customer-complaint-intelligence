@@ -573,6 +573,47 @@ class RelayP1Test(unittest.TestCase):
             self.assertIsNone(stop_reason("L 无货，XXL 有货。", [question], facts))
             self.assertEqual(stop_reason("L 有货，XXL 有货。", [question], facts), "unsupported_availability")
 
+    def test_repurchase_checks_only_the_purchased_sku_and_never_assumes_checkout(self):
+        with TemporaryDirectory() as tmp:
+            store = RelayStore(Path(tmp) / "store.sqlite3")
+            store.install_return_demo()
+            order = store["RTN-321"]
+            question = "Could I buy the same towel set again if possible?"
+            query = need("inventory", question, item="towel set", variants=("same towel set", "towel set"))
+            checked, route = serve(order, [query])
+            self.assertEqual((route["route"], route["intent"]), ("direct", None))
+            self.assertEqual(len(checked), 1)
+            fact = checked[0]
+            self.assertEqual((fact["line_id"], fact["sku"], fact["variant"], fact["value"]),
+                             (1, "TOWEL-02", "黑色", "available"))
+            self.assertIn("black", customer_fact(fact, "en"))
+            self.assertIn("can't verify whether checkout", customer_fact(fact, "en"))
+            self.assertIsNone(stop_reason(customer_fact(fact, "en"), [question], checked, route=route))
+
+            for quote, choices, expected in (
+                ("I want to order the same towel set again, in blue.", ("same towel set", "blue"), ("蓝色", "available")),
+                ("Can I buy the same towel set in green?", ("green",), ("green", "unknown")),
+                ("Is the towel set in stock?", ("towel set",), ("", "needs_variant")),
+                ("I do not want to buy the same towel set again.", ("same towel set",), ("", "needs_variant")),
+                ("Could I buy the same towel set again, in green?", ("same towel set",), ("", "needs_variant")),
+                ("I want the same towel set again in green. Is it in stock?", ("same towel set",), ("", "needs_variant")),
+            ):
+                with self.subTest(quote=quote):
+                    results, _ = serve(order, [need("inventory", quote, item="towel set", variants=choices)])
+                    self.assertEqual((results[0]["variant"], results[0]["value"]), expected)
+                    self.assertNotIn("variant_source", results[0])
+            conditional = query.model_copy(update={"condition": "if possible"})
+            self.assertEqual(serve(order, [conditional])[0][0]["value"], "needs_variant")
+
+            chinese = "我想再买同款保温杯，还有货吗？"
+            result, _ = serve(order, [need("inventory", chinese, item="保温杯", variants=("同款保温杯",))])
+            self.assertEqual((result[0]["sku"], result[0]["line_id"]), ("MUG-01", 2))
+            with closing(store.connect()) as db, db:
+                db.execute("DELETE FROM store_inventory WHERE sku_id='TOWEL-02' AND store_id='WEB'")
+            unverified, _ = serve(store["RTN-321"], [query])
+            self.assertEqual((unverified[0]["sku"], unverified[0]["value"]), ("TOWEL-02", "unknown"))
+            self.assertIn("couldn't verify stock", unverified[0]["text_en"])
+
     def test_supplement_keeps_confirmed_preference_and_given_conditions(self):
         with TemporaryDirectory() as tmp:
             order = RelayStore(Path(tmp)/"store.sqlite3")["RJT-302"]

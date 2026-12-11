@@ -310,12 +310,13 @@ def policy(order, line, kind):
                       policy_id=rule["id"] if rule else None, unverified=unknown)
 
 
-def inventory(order, line, variants):
+def inventory(order, line, variants, *, purchased=False):
     records = order["line_services"][line["line_id"]]["availability_records"]
     availability = {name.casefold(): row for row in records
                     for name in (row["variant"], VARIANT_EN.get(row["variant"], row["variant"]))}
     for requested in variants or [""]:
-        checked = availability.get(requested.casefold())
+        checked = (next((row for row in records if row["sku"] == line["sku"]), None)
+                   if purchased else availability.get(requested.casefold()))
         quantity = checked["quantity"] if checked else None
         variant = checked["variant"] if checked else requested
         if not variant:
@@ -327,9 +328,59 @@ def inventory(order, line, variants):
             zh, en, status = f"{variant} 当前有货。", f"{variant} is in stock.", "available"
         else:
             zh, en, status = f"{variant} 当前无货。", f"{variant} is out of stock.", "unavailable"
-        yield with_scope(order, "inventory", status, zh, en, line=line, variant=variant,
-                         as_of=checked["checked_at"] if checked else None,
-                         unverified=["order_entry", "restock_date"])
+        stamp = checked["checked_at"] if checked else None
+        scope = with_scope(order, "inventory", status, zh, en, line=line, variant=variant, as_of=stamp,
+                           unverified=["order_entry", "restock_date"])
+        if purchased:
+            item = f"这笔订单里的{line['name']}（{variant}）"
+            item_en = f"the {english_name(line)} on your order ({VARIANT_EN.get(variant, variant)})"
+            if status == "unknown":
+                scope.update(text=f"暂时查不到{item}在原购买渠道的库存。能否下单也无法核实。",
+                             text_en=f"I couldn't verify stock for {item_en}. I can't verify checkout either.")
+            else:
+                stock = "有货" if status == "available" else "无货"
+                stock_en = "in stock" if status == "available" else "out of stock"
+                scope.update(text=f"原购买渠道 {stamp} 的库存记录显示，{item}{stock}。能否下单还无法核实。",
+                             text_en=f"The {stamp} inventory record shows {item_en} is {stock_en} "
+                                     "at the store you bought it from. "
+                                     "I can't verify whether checkout is available.")
+            scope.update(variant_source="purchased_order_line", sku=line["sku"], stock_store_id=order["store_id"])
+        yield scope
+
+
+def inventory_for_need(order, line, need, variants):
+    """Distinguish item references from variants before looking up the stock row."""
+    english = (english_name(line), *ITEM_TERMS.get(line["product_id"], ()))
+    labels = {line["name"].casefold(), *(name.casefold() for name in english)}
+    records = order["line_services"][line["line_id"]]["availability_records"]
+    options_by_name = {name.casefold(): row["variant"] for row in records
+                       for name in (row["variant"], VARIANT_EN.get(row["variant"], row["variant"]))}
+    reference = re.compile(r"^(?:(?:the )?same\s+|同款\s*|同样的\s*)", re.I)
+    supplied = [value.strip() for value in variants]
+    explicit = [value for value in supplied if value and
+                (value.casefold() in options_by_name or reference.sub("", value.casefold()) not in labels)]
+    if explicit:
+        return list(inventory(order, line, explicit))
+    options = list(dict.fromkeys(
+        option for name, option in options_by_name.items()
+        if re.search(rf"(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])", need.quote, re.I)
+    ))
+    if options:
+        return list(inventory(order, line, options))
+
+    # A repurchase reference can answer for the purchased SKU. A generic product
+    # question still needs a variant, as might a customer considering another size.
+    names_en = "|".join(re.escape(name) for name in english)
+    purchase_again = (
+        rf"\b(?:i(?:['’]d| would) (?:rather|like to)|i want to|(?:can|could) i)\s+(?:just\s+)?"
+        rf"(?:order|buy|reorder|purchase)\s+the\s+same\s+(?:{names_en})\s+again(?=\s*(?:[.!?]|$)|,?\s+if\b)"
+        rf"|(?:我(?:还)?想|请问能否|还能不能)再(?:买|订)(?:一[个件套])?\s*同款\s*{re.escape(line['name'])}"
+        r"(?=\s*(?:[。！？?]|$|[，,]?\s*(?:还有货|有货|有没有货)))"
+    )
+    if (need.mode == "question" and not need.condition and not need.review_needed
+            and re.search(purchase_again, need.quote, re.I)):
+        return list(inventory(order, line, [line["variant"]], purchased=True))
+    return list(inventory(order, line, []))
 
 
 def product(order, line):
@@ -506,13 +557,10 @@ def serve(order, needs, *, material=None, unavailable=False, human_requested=Fal
             catalog = {row["variant"].casefold() for row in entries}
             variants = [v for v in variants if v.casefold() in catalog or
                         any(v.casefold() == label for label in VARIANT_EN.values())]
-        if need.kind == "inventory" and not variants:
-            variants = [
-                row["variant"] for row in order["line_services"][line["line_id"]]["availability_records"]
-                if any(re.search(rf"(?<![A-Za-z0-9]){re.escape(name)}(?![A-Za-z0-9])", need.quote, re.I)
-                       for name in (row["variant"], VARIANT_EN.get(row["variant"], row["variant"])))
-            ]
-        checked = tools_for(order, need.kind, line, variants, material=material, return_record=return_record)
+        if need.kind == "inventory":
+            checked = inventory_for_need(order, line, need, variants)
+        else:
+            checked = tools_for(order, need.kind, line, variants, material=material, return_record=return_record)
         findings.extend(checked)
         if need.kind not in REVIEW_NAMES:
             continue

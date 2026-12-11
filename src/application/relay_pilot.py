@@ -76,11 +76,16 @@ def read_context(provider, identity, email, turns, phase, order, material, *,
 def draft(provider, identity, trace, turns, phase, channel, subject=None, *, strict=False, staff_replies=()):
     facts, decision, locale = trace["service_facts"], trace["decision"], trace["locale"]
     outcome, failure = None, trace["analysis_issue"]
-    if not failure and channel == "email":
-        text = intelligence.billing_facts_reply(trace["plan"], facts, decision, locale)
+    if not failure:
+        if channel == "email":
+            text = intelligence.billing_facts_reply(trace["plan"], facts, decision, locale)
+            source = "billing_facts"
+        else:
+            text = intelligence.purchased_stock_reply(trace["plan"], facts, decision, locale, turns[-1])
+            source = "purchased_stock"
         if text is not None and intelligence.stop_reason(text, turns, facts, route=decision, channel=channel) is None:
-            trace.update(reply=text, output_issue=None, reply_run=None, draft_source="billing_facts",
-                         service_result="answered")
+            trace.update(reply=text, output_issue=None, reply_run=None, draft_source=source,
+                         service_result="answered", read_only_fast_path=True)
             return
     if not failure:
         try:
