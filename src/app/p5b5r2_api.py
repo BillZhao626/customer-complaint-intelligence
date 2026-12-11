@@ -241,24 +241,22 @@ def create(db_path, *, web_directory=None, evidence=None, live_driver=None, revi
     def read_case(case_id):
         c=store.get(case_id)
         if not c: raise KeyError(case_id)
-        result=detail(store,case_id); state=state_for(store,case_id)
-        result['local_events']=actions.list(c['run'].input_hash)
         params=c['run'].config.parameters
+        arm=(params.get('arm') or 'B2')
+        label=f'已保存真实 {arm} 首次输出 · 合成实验' if c['run'].config.backend=='deepseek_live' else '离线演示记录'
+        result=detail(store,case_id,source_label=label); state=state_for(store,case_id)
+        result['local_events']=actions.list(c['run'].input_hash)
         if params.get('experiment')=='p5b8r6':
             scope=dict(product_case_id=case_id,run_id=c['run'].run_id,arm=params.get('arm','GUIDED'))
             initial=[dict(e,evidence_role='GENERATION_RECEIPT') for e in c['run'].metadata.get('runtime',{}).get('events',[]) if e.get('input_hash')==c['run'].input_hash]
             operational=[dict(e,evidence_role='POST_GENERATION_LOCAL_TASK_NOT_RETROACTIVE') for e in result['local_events'] if e.get('payload',{}).get('execution_scope')==scope]
             result['local_events']=initial+operational
-        arm=(params.get('arm') or 'B2')
-        result['source_label']=f'已保存真实 {arm} 首次输出 · 合成实验' if c['run'].config.backend=='deepseek_live' else '离线演示记录'
         result['conversation_state']=state.extract()
         result['timeline']=[dict(role=m['role'],body=m['text'],source='source_context_not_delivery_receipt') for m in state.messages]
         relay_run = c['run'].metadata.get('relay_pilot')
         if relay_run:
             result['sources'][1:1] = relay_read_sources(relay_run)
-            if relay_run.get('draft_source') == 'billing_facts':
-                result['source_label'] = '按核实记录整理 · 账单核对'
-            elif relay_run.get('output_issue'):
+            if relay_run.get('output_issue'):
                 result['source_label'] = '查询记录已保留 · 本次回复需人工补充'
         result['live_dispatch']='EXPLICIT_NEW_MAIL_ONLY'
         followup_allowed = getattr(live_driver, 'followup_allowed', None)

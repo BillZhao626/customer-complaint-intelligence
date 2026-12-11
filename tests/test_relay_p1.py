@@ -125,7 +125,26 @@ class RelayP1Test(unittest.TestCase):
                     subject="Charge and refund", body=f"{postage} {refund}", order_id="RTN-321",
                     operation_id="billing-fixture", synthetic_confirmed=True,
                 )).raise_for_status().json()
-                detail = client.get(f"/api/p5b5r2/cases/{saved['case_id']}").raise_for_status().json()
+                case_path = f"/api/cases/{saved['case_id']}"
+                inbox_path = f"/api/p5b5r2/cases/{saved['case_id']}"
+                detail = client.get(inbox_path).raise_for_status().json()
+                self.assertEqual(client.get(case_path).raise_for_status().json()["source_label"], detail["source_label"])
+                state = detail
+                for action, checks in (
+                    ("take_over", {}),
+                    ("approve", {"facts_evidence": True, "authority_privacy": True, "all_issues": True}),
+                    ("simulate_send", {}),
+                ):
+                    state = client.post(f"{case_path}/actions", headers=headers, json=dict(
+                        action=action, operation_id=f"billing-test-{action}", revision=state["revision"],
+                        reason="Check the mail draft against the three separate facts", checks=checks,
+                    )).raise_for_status().json()
+                    self.assertEqual(state["source_label"], detail["source_label"])
+                delivered = client.get(inbox_path).raise_for_status().json()
+                self.assertEqual(delivered["state"], "simulated_sent")
+                self.assertEqual(delivered["receipt"], state["receipt"])
+                self.assertEqual(delivered["receipt"]["body_hash"], detail["draft"]["body_hash"])
+                self.assertEqual(delivered["receipt"]["body"], detail["draft"]["body"])
             self.assertEqual([call.args[1] for call in provider.invoke.call_args_list], ["interpret"])
             metadata = detail["run_trace"]["metadata"]
             trace = metadata["relay_pilot"]

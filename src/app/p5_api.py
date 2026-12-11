@@ -119,7 +119,7 @@ def summary(case, customer_body):
                 blocked=case['quality']['status']=='blocked', source_kind=case['source_kind'])
 
 
-def detail(store, case_id):
+def detail(store, case_id, *, source_label=None):
     case = store.get(case_id)
     if not case: raise KeyError(case_id)
     route = triage(case)
@@ -139,13 +139,18 @@ def detail(store, case_id):
                 actions.append('simulate_send' if case['state']=='approved' else 'approve')
             if route['can_quick_confirm']: actions.append('quick_confirm')
     else: actions.append('followup')
+    relay_run = case['run'].metadata.get('relay_pilot') or {}
+    if relay_run.get('draft_source') == 'billing_facts':
+        source_label = '按核实记录整理 · 账单核对'
+    if source_label is None:
+        source_label = ('真实模型生成 · 未发送草稿' if case['source_kind']=='real_new_analysis'
+                        else '真实历史回复重放' if case['source_kind']=='real_replay' else '离线预写 · 非实时模型')
     result = dict(**summary(case, customer_body), current_version=case['current_version'], draft=case['draft'],
                   suggestion=case['run'].result.suggested_reply if case['run'].result else '',
                   summary=(case['analysis'] or {}).get('summary', '尚无可用分析，请人工阅读原文。'),
                   messages=messages, triage=route, quality=case['quality'],
                   sources=source, events=case['events'], drafts=case['drafts'], receipt=case['receipt'],
-                  allowed_actions=actions, source_label=('真实模型生成 · 未发送草稿' if case['source_kind']=='real_new_analysis'
-                    else '真实历史回复重放' if case['source_kind']=='real_replay' else '离线预写 · 非实时模型'), simulation_only=True)
+                  allowed_actions=actions, source_label=source_label, simulation_only=True)
     key = (case['run'].config.parameters or {}).get('p5_case_id')
     if key:
         from src.application.p5_quality import get_case, p5_strategy
