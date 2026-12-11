@@ -310,14 +310,15 @@ def out_of_scope_return_date(reply, facts):
     return False
 
 
-def compose(provider, identity, turns, facts, phase, *, route, locale, channel,
-            direct=False, subject=None, plan=None, staff_replies=(), rewrite=None):
+def compose_messages(turns, facts, *, route, locale, channel, direct=False, subject=None,
+                     plan=None, staff_replies=(), rewrite=None):
+    """Build the writer request. The direct control shares scope and authority with the product."""
     evidence = [dict(key=f["key"], text=customer_fact(f, locale),
                      value=f["value"], variant=f.get("variant"), line_id=f.get("line_id"), record=f.get("tool"),
                      return_id=f.get("return_id"),
                      source=f["source"], order_id=f.get("order_id"), unverified=f.get("unverified", [])) for f in facts]
     refers_to_reply = bool(plan and plan.get("history_reference"))
-    active_turns = turns[-1:] if channel == "email" and staff_replies and not refers_to_reply and not direct else turns
+    active_turns = turns[-1:] if channel == "email" and staff_replies and not refers_to_reply else turns
     payload = dict(customer_messages=active_turns, subject=subject, channel=channel, language=locale,
                    bound_order=route.get("bound_order"), store_facts=evidence,
                    available_path=response_path(route, channel))
@@ -330,30 +331,39 @@ def compose(provider, identity, turns, facts, phase, *, route, locale, channel,
         path["next_step"] = "request_detail"
     else:
         path["next_step"] = "answer_only"
-    if staff_replies and (direct or refers_to_reply):
+    if staff_replies and refers_to_reply:
         payload["earlier_reviewed_staff_replies"] = staff_replies
+    intent = route.get("intent") or {}
     if not direct and plan is not None:
-        intent = route.get("intent") or {}
         payload["active_needs"] = [
             {**need, "variants": [], "condition": ""} if intent.get("edited") and
             need["kind"] == intent.get("service_kind") else need
             for need in plan["needs"] if need["mode"] != "declined"
         ]
         payload["service_boundaries"] = service_boundaries(facts, route)
-        if intent.get("edited"):
-            # The free-text card edit is stored locally. Only already authorized text can travel upstream.
-            payload["current_customer_preference"] = {
-                "goal": intent.get("service_kind"),
-                "size": literal(intent.get("size"), None, turns),
-                "condition": literal(intent.get("condition"), None, turns),
-            }
-    instruction, stage = REPLY, "direct" if direct else "compose"
+    if plan is not None and intent.get("edited"):
+        # The free-text card edit is stored locally. Only already authorized text can travel upstream.
+        payload["current_customer_preference"] = {
+            "goal": intent.get("service_kind"),
+            "size": literal(intent.get("size"), None, turns),
+            "condition": literal(intent.get("condition"), None, turns),
+        }
+    instruction = REPLY
     if rewrite:
         instruction += "\nCorrection for the rejected draft: " + REWRITE_GUIDANCE[rewrite]
+    return [("system", instruction), ("human", json.dumps(payload, ensure_ascii=False))]
+
+
+def compose(provider, identity, turns, facts, phase, *, route, locale, channel,
+            direct=False, subject=None, plan=None, staff_replies=(), rewrite=None):
+    messages = compose_messages(turns, facts, route=route, locale=locale, channel=channel,
+                                direct=direct, subject=subject, plan=plan,
+                                staff_replies=staff_replies, rewrite=rewrite)
+    stage = "direct" if direct else "compose"
+    if rewrite:
         stage = "rephrase"
         identity += ":rephrase"
-    return provider.invoke(identity+":reply", stage,
-        [("system", instruction), ("human", json.dumps(payload, ensure_ascii=False))], phase=phase)
+    return provider.invoke(identity+":reply", stage, messages, phase=phase)
 
 
 def asserts_capability(text, pattern):

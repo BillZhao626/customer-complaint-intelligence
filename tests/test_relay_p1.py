@@ -11,7 +11,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from relay import create_relay
-from src.application.relay_intelligence import customer_fact, stop_reason
+from src.application.relay_intelligence import compose_messages, customer_fact, stop_reason
 from src.application.relay_pilot import RelayPilotMail, quality_with_verified_dates
 from src.application.relay_service import Need, serve, staff_facts
 from src.infrastructure.relay_ledger import BudgetStopped, RelayLedger
@@ -177,6 +177,40 @@ class RelayP1Test(unittest.TestCase):
         customer, staff = RelayPilotMail.provider_history(parent, messages)
         self.assertEqual(customer, ["Could you check my lamp?"])
         self.assertEqual(staff, ["The lamp has not shipped."])
+
+    def test_direct_control_shares_the_same_mail_history_scope(self):
+        staff = ["The lamp has not shipped."]
+        options = dict(route={"route": "direct", "bound_order": "RJT-307"},
+                       locale="en", channel="email", staff_replies=staff)
+        original = "Has my lamp shipped?"
+        for latest, reference in (("Does it come with a cable?", ""),
+                                  ("You said it hasn't shipped. Can I change the delivery address?",
+                                   "You said it hasn't shipped.")):
+            with self.subTest(reference=reference):
+                turns = [original, latest]
+                plan = {"needs": [], "history_reference": reference}
+                guided = json.loads(compose_messages(turns, [], plan=plan, **options)[-1][1])
+                direct = json.loads(compose_messages(turns, [], plan=plan, direct=True, **options)[-1][1])
+                guided.pop("active_needs")
+                guided.pop("service_boundaries")
+                self.assertEqual(guided, direct)
+                self.assertEqual(direct["customer_messages"], turns if reference else [latest])
+                self.assertEqual(direct.get("earlier_reviewed_staff_replies"), staff if reference else None)
+
+    def test_direct_control_sees_only_the_same_authorized_card_preferences(self):
+        route = {"route": "confirm", "bound_order": "TOP-1158", "intent": {
+            "edited": True, "service_kind": "exchange", "goal": "核对换货资格", "line_id": 1,
+            "size": "XL", "condition": "Locally edited, not in the customer's messages.",
+        }}
+        plan = {"needs": [need("exchange", "Can I exchange it for L?", variants=["L"]).model_dump()]}
+        turns = ["Can I exchange it for L?", "Actually I want XL."]
+        options = dict(route=route, locale="en", channel="chat", plan=plan)
+        guided = json.loads(compose_messages(turns, [], **options)[-1][1])
+        direct = json.loads(compose_messages(turns, [], direct=True, **options)[-1][1])
+        self.assertEqual(guided["active_needs"][0]["variants"], [])
+        self.assertEqual(guided["available_path"], direct["available_path"])
+        self.assertEqual(guided["current_customer_preference"], direct["current_customer_preference"])
+        self.assertEqual(direct["current_customer_preference"], {"goal": "exchange", "size": "XL", "condition": ""})
 
     def test_dispatch_uncertainty_does_not_mask_commitments(self):
         order_fact = dict(key="delivery", text="The order is being prepared.",

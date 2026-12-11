@@ -68,7 +68,8 @@ def case_pair(row, origin, folder, ledger):
         try:
             reference=compose(ledger,serial,history,facts,row["split"],route=route,
                               locale=trace.get("locale",row["locale"]),channel=row["channel"],
-                              direct=True,subject=row["subject"] if row["channel"]=="email" else None)
+                              direct=True,plan=trace.get("plan"),
+                              subject=row["subject"] if row["channel"]=="email" else None)
             reference["guard"]=stop_reason(reference["raw"],history,facts,route=route,channel=row["channel"])
         except Exception as error:
             reference=dict(error=type(error).__name__)
