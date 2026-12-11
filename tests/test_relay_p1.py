@@ -11,7 +11,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from relay import create_relay
-from src.application.relay_intelligence import compose_messages, customer_fact, stop_reason
+from src.application.relay_intelligence import compose_messages, customer_fact, safe_reply, stop_reason
 from src.application.relay_pilot import RelayPilotMail, quality_with_verified_dates
 from src.application.relay_service import Need, serve, staff_facts
 from src.infrastructure.relay_ledger import BudgetStopped, RelayLedger
@@ -329,6 +329,42 @@ class RelayP1Test(unittest.TestCase):
             self.assertIn("store covers", send_back[0]["text_en"])
             postage, _ = serve(store["RTN-322"], [need("return_postage", "Can I send it back for free?")])
             self.assertEqual([f["value"] for f in postage], ["return_authorized", "postage_unverified"])
+
+    def test_same_status_returns_preserve_both_record_scopes(self):
+        with TemporaryDirectory() as tmp:
+            store = RelayStore(Path(tmp) / "store.sqlite3")
+            store.install_return_demo()
+            with closing(store.connect()) as db, db:
+                db.execute("""INSERT INTO store_return_authorizations
+                    SELECT 'RA-R399',order_id,line_id,authorized_on,method,postage_payer,label_reference
+                    FROM store_return_authorizations WHERE id='RA-R320'""")
+                db.execute("""INSERT INTO store_return_events (id,return_id,status,occurred_on)
+                    SELECT 'RE-399-2','RA-R399',status,occurred_on
+                    FROM store_return_events WHERE id='RE-320-2'""")
+
+            order = store["RTN-320"]
+            clauses = ["Did return RA-R320 arrive?", "And did return RA-R399 arrive?"]
+            turn = " ".join(clauses)
+            first, second = [need("return_tracking", clause) for clause in clauses]
+            one, _ = serve(order, [first], current_text=clauses[0])
+            other, _ = serve(order, [second], current_text=clauses[1])
+            self.assertEqual(one[0]["text_en"], other[0]["text_en"])
+
+            checked, decision = serve(order, [first, second, first], current_text=turn)
+            self.assertEqual((decision["route"], decision["intent"]), ("direct", None))
+            self.assertEqual(
+                [(f["return_id"], f["record_ids"], f["line_id"], f["value"]) for f in checked],
+                [("RA-R320", ["RE-320-2"], 1, "carrier_delivered"),
+                 ("RA-R399", ["RE-399-2"], 1, "carrier_delivered")],
+            )
+            for direct in (False, True):
+                messages = compose_messages([turn], checked, route=decision, locale="en", channel="chat",
+                                            direct=direct, plan={"needs": [first.model_dump(), second.model_dump()]})
+                evidence = json.loads(messages[-1][1])["store_facts"]
+                self.assertEqual([fact["return_id"] for fact in evidence], ["RA-R320", "RA-R399"])
+            for locale in ("en", "zh"):
+                reply = safe_reply(checked, decision, locale)
+                self.assertEqual((reply.count("RA-R320"), reply.count("RA-R399")), (1, 1))
 
     def test_return_review_persists_the_same_authorization_and_line(self):
         with TemporaryDirectory() as tmp:

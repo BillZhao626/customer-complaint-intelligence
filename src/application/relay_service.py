@@ -543,8 +543,20 @@ def serve(order, needs, *, material=None, unavailable=False, human_requested=Fal
             route["intent"]["return_id"] = return_id
     elif findings:
         route["route"] = "direct"
-    unique_facts = {(f["key"], f["text"], f["line_id"]): f for f in findings}
-    return list(unique_facts.values()), route
+    # Separate returns for the same item can have identical status text.
+    unique_facts = {
+        (fact["key"], fact["line_id"], fact.get("return_id"), fact["text"]): fact
+        for fact in findings
+    }
+    results = list(unique_facts.values())
+    references = {fact["return_id"] for fact in results if fact.get("return_id")}
+    if len(references) > 1:
+        for fact in results:
+            reference = fact.get("return_id")
+            if reference:
+                fact["text"] = f"{reference} · {fact['text']}"
+                fact["text_en"] = f"{reference} · {fact['text_en']}"
+    return results, route
 
 
 def staff_facts(order, intent, material):
