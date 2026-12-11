@@ -200,6 +200,42 @@ class RelayP1Test(unittest.TestCase):
             self.assertEqual(ambiguous[0]["value"], "select_item")
             self.assertEqual(unrelated[0]["value"], "separate_item")
 
+    def test_packaging_question_projects_only_its_missing_fact(self):
+        with TemporaryDirectory() as folder:
+            store = RelayStore(Path(folder) / "store.sqlite3")
+            order = store["RJT-317"]
+            box = need("product", "Does the reading lamp come with its own box?")
+            cable = need("product", "Does the reading lamp come with a USB-C cable?")
+            scoped, decision = serve(order, [box])
+            self.assertEqual(decision["route"], "direct")
+            self.assertIsNone(decision["intent"])
+            self.assertEqual((scoped[0]["value"], scoped[0]["record_ids"], scoped[0]["line_id"]),
+                             ("packaging_unverified", ["LAMP"], 1))
+            self.assertIn("own box", safe_reply(scoped, decision, "en"))
+            self.assertNotIn("USB-C", safe_reply(scoped, decision, "en"))
+            variants = [
+                "Does the lamp come with a USB-C cable in the box?",
+                "Does the lamp come in a box, and does it have a USB-C cable?",
+            ]
+            for question in variants:
+                with self.subTest(question=question):
+                    full, _ = serve(order, [need("product", question)])
+                    self.assertEqual(full[0]["value"], "verified")
+                    self.assertIn("USB-C", full[0]["text"])
+            both, _ = serve(order, [box, cable])
+            self.assertEqual([fact["value"] for fact in both], ["packaging_unverified", "verified"])
+            self.assertIn("USB-C", both[1]["text"])
+
+            chinese, _ = serve(store["RJT-304"], [need("product", "请问浴巾套装自带包装盒吗？")])
+            self.assertEqual((chinese[0]["value"], chinese[0]["line_id"]), ("packaging_unverified", 2))
+
+            with closing(store.connect()) as db, db:
+                db.execute("UPDATE store_products SET description=description || ? WHERE id=?",
+                           (" 零售包装为再生纸盒。", "LAMP"))
+            documented, _ = serve(store["RJT-317"], [box])
+            self.assertEqual(documented[0]["value"], "verified")
+            self.assertIn("再生纸盒", documented[0]["text"])
+
     def test_new_mail_requires_staff_source_attestation_and_unique_operation_scope(self):
         with TemporaryDirectory() as tmp:
             provider = FixtureProvider()

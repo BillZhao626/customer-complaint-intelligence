@@ -46,6 +46,10 @@ EXCLUDED_RETURN = re.compile(
     r"(RA-[A-Z0-9]+)(?![A-Z0-9-])", re.I,
 )
 VARIANT_EN = {"黑色": "black", "蓝色": "blue", "标准款": "standard"}
+CATALOG_PACKAGING = re.compile(
+    r"包装|包裝|盒|箱|纸袋|紙袋|封装|封裝|"
+    r"\b(?:box\w*|pack\w*|carton\w*|wrap\w*|blister|clamshell|pouch\w*|crate\w*)\b", re.I,
+)
 
 
 class Need(BaseModel):
@@ -383,8 +387,34 @@ def inventory_for_need(order, line, need, variants):
     return list(inventory(order, line, []))
 
 
-def product(order, line):
+def asks_only_about_packaging(need, line):
+    if need.mode != "question" or need.condition or need.review_needed:
+        return False
+    quote = need.quote.strip().rstrip("?？").strip()
+    aliases = "|".join(re.escape(name) for name in (english_name(line), *ITEM_TERMS.get(line["product_id"], ())))
+    item = rf"(?:it|(?:(?:the|this|my)\s+)?(?:{aliases}))"
+    english = (
+        rf"(?:does {item} (?:come|ship) (?:with|in)|is {item} (?:sold|supplied|packed|packaged) (?:with|in))\s+"
+        r"(?:(?:its own|a|an|the)\s+(?:(?:own|retail|separate|original|cardboard)\s+)?(?:box|carton)"
+        r"|(?:its own |retail )?packaging)"
+    )
+    chinese = (
+        rf"(?:请问[，,]?\s*)?(?:(?:这[款台件个])?{re.escape(line['name'])}|它|这款)\s*"
+        r"(?:自带|附带|配有|带|有|有没有)\s*(?:自己的|原装|单独的?|独立的?)?\s*"
+        r"(?:包装[盒箱]?|纸盒|纸箱|盒子)(?:吗|么)?"
+    )
+    return bool(re.fullmatch(english, quote, re.I) or re.fullmatch(chinese, quote))
+
+
+def product(order, line, need=None):
     variants = "、".join(r["variant"] for r in order["line_services"][line["line_id"]]["availability_records"])
+    # The free-text catalog can contain details or qualifiers that this lookup cannot safely split.
+    if (need and asks_only_about_packaging(need, line)
+            and not CATALOG_PACKAGING.search(f"{line['description']} {variants}")):
+        return with_scope(order, "product", "packaging_unverified",
+                          f"商品资料无法确认{line['name']}是否有独立包装盒。",
+                          f"The product details don't confirm whether the {english_name(line)} comes in its own box.",
+                          line=line, record_ids=[line["product_id"]], unverified=["product_packaging"])
     zh = f"{line['name']}：{line['description']} 已记录规格：{variants}。"
     return with_scope(order, "product", "verified", zh, "", line=line)
 
@@ -559,6 +589,8 @@ def serve(order, needs, *, material=None, unavailable=False, human_requested=Fal
                         any(v.casefold() == label for label in VARIANT_EN.values())]
         if need.kind == "inventory":
             checked = inventory_for_need(order, line, need, variants)
+        elif need.kind == "product":
+            checked = [product(order, line, need)]
         else:
             checked = tools_for(order, need.kind, line, variants, material=material, return_record=return_record)
         findings.extend(checked)
