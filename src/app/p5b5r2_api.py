@@ -256,7 +256,9 @@ def create(db_path, *, web_directory=None, evidence=None, live_driver=None, revi
         relay_run = c['run'].metadata.get('relay_pilot')
         if relay_run:
             result['sources'][1:1] = relay_read_sources(relay_run)
-            if relay_run.get('output_issue'):
+            if relay_run.get('draft_source') == 'billing_facts':
+                result['source_label'] = '按核实记录整理 · 账单核对'
+            elif relay_run.get('output_issue'):
                 result['source_label'] = '查询记录已保留 · 本次回复需人工补充'
         result['live_dispatch']='EXPLICIT_NEW_MAIL_ONLY'
         followup_allowed = getattr(live_driver, 'followup_allowed', None)

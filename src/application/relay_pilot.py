@@ -33,7 +33,7 @@ def locale_for(turns):
 
 
 def read_context(provider, identity, email, turns, phase, order, material, *,
-                 subject=None, strict=False, staff_replies=(), edited=None):
+                 channel, subject=None, strict=False, staff_replies=(), edited=None):
     locale = locale_for(turns[-1:])
     try:
         plan, interpretation = intelligence.analyze(provider, identity, turns, phase, order=order, subject=subject, staff_replies=staff_replies)
@@ -57,6 +57,8 @@ def read_context(provider, identity, email, turns, phase, order, material, *,
                  if f["key"] in ("refund", "delivery", "order")]
         decision = dict(route="direct" if facts else "general")
     else:
+        if channel == "email":
+            plan = intelligence.recover_statement_need(plan, turns[-1])
         analysis = intelligence.projection(plan, order)
         locale = plan.locale
         unavailable = bool(plan.material_unavailable_quote or any(
@@ -74,6 +76,12 @@ def read_context(provider, identity, email, turns, phase, order, material, *,
 def draft(provider, identity, trace, turns, phase, channel, subject=None, *, strict=False, staff_replies=()):
     facts, decision, locale = trace["service_facts"], trace["decision"], trace["locale"]
     outcome, failure = None, trace["analysis_issue"]
+    if not failure and channel == "email":
+        text = intelligence.billing_facts_reply(trace["plan"], facts, decision, locale)
+        if text is not None and intelligence.stop_reason(text, turns, facts, route=decision, channel=channel) is None:
+            trace.update(reply=text, output_issue=None, reply_run=None, draft_source="billing_facts",
+                         service_result="answered")
+            return
     if not failure:
         try:
             options = dict(route=decision, locale=locale, channel=channel, subject=subject, plan=trace["plan"],
@@ -115,7 +123,7 @@ class RelayPilotChat(Chat):
             email = legacy.email_input(session, order["label"] if order else "客户会话", operation, turns)
             identity = f"customer:{session}:{operation}"
             trace.update(read_context(self.provider, identity, email, turns, self.phase, order,
-                                      scope["material"], edited=scope["intent"]))
+                                      scope["material"], channel="chat", edited=scope["intent"]))
             for fact in trace["service_facts"]:
                 if not self.publish_fact(session, operation, object_id, fact):
                     return self.finish_turn(session, operation, object_id, scope, trace, suppress=True)
@@ -300,7 +308,7 @@ class RelayPilotMail:
             admission=admission, context=context_hash))
         identity = f"mail:p1:{operation_id}"
         trace = read_context(self.provider, identity, email, turns, self.phase, order, None,
-                             subject=subject, strict=True, staff_replies=staff_replies)
+                             channel="email", subject=subject, strict=True, staff_replies=staff_replies)
         trace.update(input_scope=admission, bound_order=order["id"] if order else None,
                      provider_staff_hashes=[digest(text) for text in staff_replies])
         draft(self.provider, identity, trace, turns, self.phase, "email", subject, strict=True, staff_replies=staff_replies)
@@ -314,8 +322,13 @@ class RelayPilotMail:
                 elapsed_ms=reply["elapsed_ms"] if reply else 0.0,
                 metadata=dict(dispatch_at=started, provider_body_deltas=reply["body_deltas"] if reply else 0)))},
             dataset_role="SOURCE_GROUNDED_DEVELOPMENT", annotation_status="AI_PROVISIONAL_NOT_HUMAN_GOLD"))
+        fact_draft = trace.get("draft_source") == "billing_facts"
+        arm = "Relay Store 账单核对草稿" if fact_draft else "Relay Store 候选"
         config = result.config.model_copy(update=dict(prompt_version=intelligence.BUILD,
-            parameters=dict(result.config.parameters, arm="Relay Store 候选", product_build=intelligence.BUILD,
+            parameters=dict(result.config.parameters, arm=arm, product_build=intelligence.BUILD,
                             context_hash=context_hash, product_transport="bounded_deepseek", source="relay_pilot_mail")))
+        metadata = dict(result.metadata, relay_pilot=trace)
+        if fact_draft:
+            metadata.update(evidence_identity="SCOPED_STORE_FACTS_DRAFT", reply_run_id=None)
         return result.model_copy(update=dict(config=config, cohort_id=config.cohort_id,
-            idempotency_key=idempotency_key(email, config), metadata=dict(result.metadata, relay_pilot=trace)))
+            idempotency_key=idempotency_key(email, config), metadata=metadata))

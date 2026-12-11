@@ -6,12 +6,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 
 from relay import create_relay
-from src.application.relay_intelligence import compose_messages, customer_fact, safe_reply, stop_reason
+from src.application.relay_intelligence import (
+    Plan, compose_messages, customer_fact, recover_statement_need, safe_reply, stop_reason,
+)
 from src.application.relay_pilot import RelayPilotMail, quality_with_verified_dates
 from src.application.relay_service import Need, serve, staff_facts
 from src.infrastructure.relay_ledger import BudgetStopped, RelayLedger
@@ -92,6 +94,56 @@ class RelayP1Test(unittest.TestCase):
             _, route = serve(None, [need("statement_entry", "What is this charge?"),
                                     need("refund_status", "Has my refund been issued?")])
             self.assertEqual(route["route"], "bind")
+
+    def test_billing_question_keeps_the_statement_scope_in_a_saved_mail_draft(self):
+        postage = "Is the extra line on my card statement the towel return postage?"
+        refund = "How far along is the towel refund?"
+        kind = dict(sentiment="neutral", experience="neutral", kind="inquiry")
+        interpretation = dict(expressed_sentiment="neutral", experience_polarity="neutral",
+                              complaint_intent="no", material_unavailable_quote="", locale="en",
+                              issues=[dict(kind, object="charge", source="billing", evidence=postage, request="identify charge"),
+                                      dict(kind, object="refund", source="after_sales", evidence=refund, request="check refund")],
+                              needs=[need("return_postage", postage, item="towel").model_dump(),
+                                     need("refund_status", refund, item="towel").model_dump()])
+        parsed = Plan.model_validate(interpretation)
+        self.assertIs(recover_statement_need(parsed, refund), parsed)
+        declined = parsed.model_copy(update={"needs": [
+            parsed.needs[0].model_copy(update={"mode": "declined"}), parsed.needs[1]]})
+        self.assertIs(recover_statement_need(declined, f"{postage} {refund}"), declined)
+
+        with TemporaryDirectory() as tmp:
+            provider = FixtureProvider()
+            provider.invoke = Mock(return_value={"request_id": "billing-fixture", "tool_args": interpretation})
+            app = create_relay(tmp, provider=provider, sandbox_mail=True, return_demo=True)
+            origin = "http://127.0.0.1:8792"
+            headers = {"Origin": origin}
+            with TestClient(app, base_url=origin) as client:
+                key = json.loads((Path(tmp) / "staff-access.json").read_bytes())["staff"]
+                client.post("/api/chat-access", json=dict(role="staff", code=key), headers=headers).raise_for_status()
+                headers["x-p5-token"] = client.get("/api/session").json()["token"]
+                saved = client.post("/api/p5b5r2/live", headers=headers, json=dict(
+                    subject="Charge and refund", body=f"{postage} {refund}", order_id="RTN-321",
+                    operation_id="billing-fixture", synthetic_confirmed=True,
+                )).raise_for_status().json()
+                detail = client.get(f"/api/p5b5r2/cases/{saved['case_id']}").raise_for_status().json()
+            self.assertEqual([call.args[1] for call in provider.invoke.call_args_list], ["interpret"])
+            metadata = detail["run_trace"]["metadata"]
+            trace = metadata["relay_pilot"]
+            self.assertEqual(trace["draft_source"], "billing_facts")
+            self.assertIsNone(trace["reply_run"])
+            self.assertIsNone(metadata["reply_run_id"])
+            self.assertEqual(detail["state"], "pending_review")
+            self.assertEqual(detail["quality"]["status"], "review_required")
+            self.assertIsNone(detail["receipt"])
+            body = detail["draft"]["body"]
+            self.assertIn("can't tell from our store records whether that charge on your statement", body)
+            self.assertIn("Store records show return postage of ¥9.50", body)
+            self.assertIn("¥62.00 refund for the towel set return is still being processed", body)
+            self.assertEqual([f["tool"] for f in trace["service_facts"]],
+                             ["payment_record_scope", "get_return_postage", "refund_status"])
+            self.assertIn("按核实记录整理", detail["source_label"])
+            with closing(app.state.chat.retail.connect()) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM store_requests").fetchone()[0], 0)
 
     def test_customer_date_uses_the_bound_scan_without_accepting_another_date(self):
         with TemporaryDirectory() as folder:

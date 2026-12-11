@@ -13,6 +13,7 @@ from src.application.product_quality import dangerous_instruction, visible
 from src.application.relay_service import Need, ORDER_REFERENCE, RETURN_REFERENCE, REVIEW_EN, english_name
 
 BUILD = "relay-p11-service-01"
+MAX_NEEDS = 6
 Polarity = Literal["positive", "negative", "neutral", "mixed", "unknown"]
 SOURCES = {
     "product": "product issue", "shipping": "delivery/logistics issue", "after_sales": "refund/exchange process issue",
@@ -25,6 +26,7 @@ CATEGORY = {"apparel": "Clothing", "electronics": "Electronics", "home": "Home A
 DATE = re.compile(r"\b20\d{2}-\d{2}-\d{2}\b")
 CUSTOMER_DATE = re.compile(rf"\b(\d{{1,2}} (?:{'|'.join(month_name[1:])}))(?: 20\d{{2}})?\b", re.I)
 MONEY = re.compile(r"(?:¥|￥|\$)\s*\d+(?:\.\d+)?")
+STATEMENT_REFERENCE = re.compile(r"\b(?:bank|card) statement\b|\b(?:on|in) (?:my|the) statement\b|账单(?:上|里|中)", re.I)
 ENTRY = re.compile(
     r"(?:请|建议|可以|需要|先|到|去).{0,10}(?:商品|订单|产品|平台)(?:页面|页|内|里).{0,24}(?:点|入口|申请|提交|确认|登记|复核|核查|咨询|操作|按提示|购物车)|"
     r"(?:visit|go to|open|click).{0,22}(?:product page|order page|return portal|seller portal)", re.I)
@@ -76,7 +78,7 @@ class Plan(BaseModel):
     experience_polarity: Polarity
     complaint_intent: Literal["yes", "no", "uncertain"]
     issues: list[Issue] = Field(min_length=1, max_length=6)
-    needs: list[Need] = Field(max_length=6)
+    needs: list[Need] = Field(max_length=MAX_NEEDS)
     material_unavailable_quote: str = Field(max_length=480)
     locale: Literal["zh", "en"]
     history_reference: str = Field(default="", max_length=240)
@@ -179,6 +181,50 @@ def analyze(provider, identity, turns, phase, *, order=None, subject=None, staff
     return plan.model_copy(update=dict(issues=issues, needs=list(unique.values()),
         material_unavailable_quote=literal(plan.material_unavailable_quote, subject, turns),
         history_reference=literal(plan.history_reference, None, turns[-1:]))), result
+
+
+def recover_statement_need(plan, current_text):
+    """Keep a quoted statement question distinct from the suggested explanation for the fee."""
+    if len(plan.needs) >= MAX_NEEDS or any(need.kind == "statement_entry" for need in plan.needs):
+        return plan
+    billing_quotes = {issue.evidence for issue in plan.issues
+                      if issue.source == "billing" and issue.kind == "inquiry" and issue.evidence in current_text}
+    postage = next((need for need in plan.needs if need.kind == "return_postage"
+                    and need.mode == "question" and not need.separate and not need.condition
+                    and need.quote in billing_quotes and STATEMENT_REFERENCE.search(need.quote)), None)
+    if postage is None:
+        return plan
+    # Capability check only. It cannot match an external payment or authorize an action.
+    statement = Need(kind="statement_entry", mode="question", quote=postage.quote, item="", variants=[],
+                     separate=False, condition="", review_needed=False)
+    return plan.model_copy(update={"needs": [statement, *plan.needs]})
+
+
+def billing_facts_reply(plan, facts, route, locale):
+    """Render independent, read-only billing facts without letting a writer connect the amounts."""
+    if not plan or route["route"] != "direct" or plan.get("history_reference"):
+        return None
+    if any(issue["source"] not in ("billing", "after_sales") or issue["kind"] != "inquiry"
+           for issue in plan["issues"]):
+        return None
+    needs = [need for need in plan["needs"] if need["mode"] != "declined"]
+    if any(need["mode"] != "question" or need["review_needed"] or need["condition"] for need in needs):
+        return None
+    tools = {"statement_entry": "payment_record_scope", "return_postage": "get_return_postage",
+             "refund_status": "refund_status"}
+    required = {tools.get(need["kind"]) for need in needs}
+    if None in required or not {"payment_record_scope", "get_return_postage"}.issubset(required):
+        return None
+    by_tool = {fact.get("tool"): fact for fact in facts}
+    if len(facts) != len(needs) or by_tool.keys() != required:
+        return None
+    if by_tool["payment_record_scope"]["value"] != "statement_entry_unverified":
+        return None
+    opening = ("您好，\n\n仅凭店内记录，我还无法确认您账单上的那笔费用是不是退货运费。" if locale == "zh" else
+               "Hi,\n\nI can't tell from our store records whether that charge on your statement is the return postage.")
+    paragraphs = [customer_fact(by_tool[tool], locale) for tool in ("get_return_postage", "refund_status")
+                  if tool in required]
+    return "\n\n".join([opening, *paragraphs])
 
 
 def projection(plan, order):
