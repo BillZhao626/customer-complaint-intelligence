@@ -291,6 +291,7 @@ class Chat:
                 if scope["ticket"] or scope["route"] not in ("confirm", "evidence"):
                     raise Conflict("当前没有可撤回的待确认诉求。")
                 scope.update(route=None, intent=None, status="withdrawn")
+                scope.pop("task_context", None)
                 self.event(db, session, "result", object=state["object"], status="withdrawn",
                            text="已撤回待确认诉求，未创建本地核查登记。")
             elif action in ("confirm", "human"):
@@ -462,6 +463,10 @@ class Chat:
             if not suppress:
                 actual["last_outcome"] = trace.get("error") or ("fallback" if trace.get("output_issue") else "completed")
                 actual["last_operation"] = operation
+                if "task_context" in trace:
+                    actual["task_context"] = trace["task_context"]
+                else:
+                    actual.pop("task_context", None)
                 if "service_result" in trace:
                     actual["service_result"] = trace["service_result"]
                 actual["analysis"] = trace.get("analysis")
