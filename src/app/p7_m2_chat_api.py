@@ -41,8 +41,13 @@ class Command(BaseModel):
                   "核对物流异常", "核查缺件", "核查退款进度", "核查投诉"] | None = None
     size: str = Field(default="", max_length=24)
     condition: str = Field(default="", max_length=480)
+    exchange_hold: bool = False
 
     def payload(self):
+        if self.exchange_hold:
+            if self.action != "confirm":
+                raise ValueError("预留授权只接受当前换货确认。")
+            return dict(exchange_hold=True)
         if self.action == "message" and self.text:
             return dict(text=self.text)
         if self.action == "bind" and self.object:
@@ -60,10 +65,10 @@ class StaffCommand(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     operation: str = Field(pattern=OPERATION)
     revision: int = Field(ge=0)
-    action: Literal["take_over", "verify", "save_edit", "approve", "simulate_send"]
+    action: Literal["take_over", "verify", "save_edit", "approve", "simulate_send", "reserve_exchange"]
     body: str | None = Field(default=None, min_length=1, max_length=4000)
     actor: str = Field(default="本地客服", min_length=1, max_length=60)
-    checks: dict[Literal["facts_evidence", "authority_privacy", "all_issues", "safety"], bool] | None = None
+    checks: dict[Literal["facts_evidence", "authority_privacy", "all_issues", "safety", "exchange_condition_verified"], bool] | None = None
 
 
 class Unlock(BaseModel):
@@ -244,7 +249,10 @@ def create(legacy, folder, web, orders, *, provider=None, allowed=(), phase="cha
 
     @app.get("/api/research/chat-insights")
     def chat_insights():
-        return overview(project(chat))
+        result = overview(project(chat), grounded=getattr(chat, "grounded", False))
+        if getattr(chat, "complaint_management", False):
+            result["complaint_management"] = True
+        return result
 
     @app.get("/api/research/chat-insights/{id}")
     def chat_insight(id: str):
@@ -252,6 +260,20 @@ def create(legacy, folder, web, orders, *, provider=None, allowed=(), phase="cha
         if row is None:
             raise HTTPException(status_code=404, detail="会话记录不存在。")
         return row
+
+    if getattr(chat, "complaint_management", False):
+        from src.application.relay_complaint_management import dashboard, project_complaints
+
+        @app.get("/api/research/complaint-intelligence")
+        def complaint_intelligence():
+            return dashboard(project_complaints(chat), show_coverage=getattr(chat, "build", None) == "relay-stage07a")
+
+        @app.get("/api/research/complaint-intelligence/{id}")
+        def complaint_evidence(id: str):
+            row = next((item for item in project_complaints(chat) if item["id"] == id), None)
+            if row is None:
+                raise HTTPException(status_code=404, detail="投诉证据不存在。")
+            return row
 
     @app.get("/api/chat-staff/tickets/{id}")
     def ticket(id: str):

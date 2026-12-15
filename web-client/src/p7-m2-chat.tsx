@@ -5,13 +5,13 @@ import {Icon, Tag} from './p5b5';
 import {ChatInsights} from './p7-m2-chat-insights';
 import './p7-m2-chat.css';
 
-type Intent = {goal: string; size: string; condition: string; edited?: boolean; service_kind?: string; line_id?: number|null};
+type Intent = {goal: string; size: string; condition: string; edited?: boolean; service_kind?: string; line_id?: number|null; reservation_offer?: string};
 type Order = {id: string; label: string};
 type State = {revision: number; object: string | null; orders: Order[]; busy: boolean;
   route: string | null; intent: Intent | null; material: {status: string} | null; status: string | null; live: boolean};
 type Fact = {key: string; text: string; value: string; source: string; as_of: string | null; order: string | null; in_reply?: boolean};
 type BusinessRequest = {
-  request_id: string; order_id: string; status_text: string; receipt_id: string;
+  request_id: string; order_id: string; status_text: string; receipt_id: string; can_reserve?: boolean;
 };
 type Timeline = Partial<State> & {seq: number; time: string; kind: string; text?: string;
   author?: string; source?: string; label?: string; stage?: string; material_label?: string; operation?: string; fact?: Fact; receipt?: string; business?: BusinessRequest};
@@ -73,8 +73,10 @@ function OrderChooser({state, choose, disabled}: {state: State; choose: (id: str
 }
 
 function IntentCard({value, disabled, edit, confirm, withdraw}: {value: Intent; disabled: boolean;
-  edit: (intent: Intent)=>Promise<boolean>; confirm: ()=>void; withdraw: ()=>void}) {
+  edit: (intent: Intent)=>Promise<boolean>; confirm: (hold: boolean)=>void; withdraw: ()=>void}) {
   const [form, setForm] = useState<Intent | null>(null);
+  const [hold, setHold] = useState(false);
+  const canHold = value.service_kind === 'exchange' && !!value.reservation_offer && value.size === value.reservation_offer;
   const choices = value.service_kind && value.line_id == null ? [value.goal] :
     [...new Set([value.goal, '核对换货资格', '核对售后资格', '仅核对库存'])];
   return <section className="m2-card" aria-label="核对诉求">
@@ -95,9 +97,11 @@ function IntentCard({value, disabled, edit, confirm, withdraw}: {value: Intent; 
       <dl className="m2-fields"><div><dt>事项</dt><dd>{value.goal}</dd></div>{value.size &&
         <div><dt>偏好</dt><dd>{value.size}</dd></div>}{value.condition&&<div><dt>条件</dt><dd>{value.condition}</dd></div>}</dl>
       <small>确认后将这项核查登记到本地客服工作台。</small>
+      {canHold && <p><label><input type="checkbox" checked={hold} disabled={disabled}
+        onChange={event=>setHold(event.target.checked)}/> 同意客服核实品相后预留 {value.size} 1 件</label></p>}
       <div className="m2-actions"><button type="button" onClick={withdraw} disabled={disabled}>撤回待确认诉求</button>
         <button type="button" onClick={()=>setForm({...value})} disabled={disabled}>修改诉求</button>
-        <button className="m2-primary" type="button" onClick={confirm} disabled={disabled}>确认并登记核查</button>
+        <button className="m2-primary" type="button" onClick={()=>confirm(canHold && hold)} disabled={disabled}>确认并登记核查</button>
       </div>
     </>}
   </section>;
@@ -217,9 +221,9 @@ export function CustomerChat() {
       <div className="m2-actions"><button onClick={()=>perform('unavailable')} disabled={disabled}>无法提供</button>
         <button className="m2-primary" onClick={()=>upload.current?.click()} disabled={disabled}>上传照片</button></div>
     </section>;
-    if (state.route === 'confirm' && state.intent) return <IntentCard key={state.object}
+    if (state.route === 'confirm' && state.intent) return <IntentCard key={JSON.stringify([state.object,state.intent])}
       value={state.intent} disabled={disabled} edit={({goal,size,condition})=>perform('edit',{goal,size,condition})}
-      confirm={()=>void perform('confirm')} withdraw={()=>void perform('withdraw')}/>;
+      confirm={hold=>void perform('confirm',hold ? {exchange_hold:true} : {})} withdraw={()=>void perform('withdraw')}/>;
     if (state.route === 'human') return <section className="m2-card"><h3>转本地人工</h3>
       <button className="m2-primary" disabled={working} onClick={()=>perform('human')}>请求人工接手</button></section>;
     return null;
@@ -398,7 +402,8 @@ export function StaffDesk({showConversation}: {showConversation: () => void}) {
     try {
       const next = await request<StaffDetail>('/api/chat-staff/tickets/' + item.ticket,
         {action, revision: item.revision, operation: crypto.randomUUID(),
-          ...(action === 'save_edit' ? {body: editor} : action === 'approve' ? {checks: checked} : {})});
+          ...(action === 'save_edit' ? {body: editor} : action === 'approve' ? {checks: checked} :
+            action === 'reserve_exchange' ? {checks: {exchange_condition_verified:true}} : {})});
       if (action === 'save_edit' || next.receipt) edits.current.delete(item.ticket);
       else if (edits.current.has(item.ticket)) {
         edits.current.set(item.ticket, {revision: next.revision, body: editor});
@@ -497,6 +502,8 @@ export function StaffDesk({showConversation}: {showConversation: () => void}) {
           {item.intent.condition && <p>{item.intent.condition}</p>}
           {item.business && <article className="b5-evidence">
             <h3>售后核查申请</h3><p>{item.business.status_text}</p><small>{item.business.request_id} · {item.business.receipt_id}</small>
+            {item.business.can_reserve && <p><button type="button" disabled={disabled}
+              onClick={()=>void update('reserve_exchange')}>确认未穿洗且吊牌完整，预留一件</button></p>}
           </article>}
           {verification && <article className="b5-evidence"><h3>核查结果</h3><p>{verification.text}</p></article>}
           {item.analysis?.issues.map(issue => <article className="b5-evidence" key={issue.issue_id}>

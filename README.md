@@ -53,6 +53,10 @@ macOS/Linux 使用 `.venv/bin/python` 替代上述 Python 路径。打开 **http
 
 ![两份保存回复的产品对照](docs/media/reply-comparison.png)
 
+## Relay Stage 07A 研究源码
+
+`codex/relay-stage07a-code` 包含可选的 Stage 07A 产品组件和前端。运行合同是 `relay.py` 的 `create_relay`，对应 `src/application/relay_stage07a.py` 的 `ResearchChat` 与 `ResearchMail`。该配置沿用 Stage 06A 联合分析。综合质量决定为 HOLD。上面的公开离线演示适用于本分支，运行 `python -B relay.py --port 8792` 可打开使用合成本地订单的 Relay 工作区。候选实证回放使用获准访问的独立封存响应与业务初态。
+
 ## LangChain 怎样参与实际链路
 
 ```mermaid

@@ -61,6 +61,21 @@ class TaskAwareRelayChat(RelayPilotChat):
     infer = staticmethod(infer_task)
     render_reply = staticmethod(render_record_reply)
     reply_issue = staticmethod(intelligence.stop_reason)
+    scoped_writer = False
+    grounded = False
+    lifecycle = False
+    fidelity = False
+    claim_guard = None
+    service_planning = False
+    complaint_management = False
+
+    @staticmethod
+    def complete_reply(reply, facts, task, locale, *, route):
+        return reply, None
+
+    @staticmethod
+    def deliver(facts, decision, reply, locale):
+        return reply
 
     @staticmethod
     def resolve_turn(store, order, task, current, *, plan, scope):
@@ -112,12 +127,17 @@ class TaskAwareRelayChat(RelayPilotChat):
                     if len(selected) > 1:
                         context["prior_task"] = {k: v for k, v in prior.items() if k != "evidence"}
                     if previous and not CONTACT.search(previous):
-                        context["previous_displayed_reply"] = previous[:2400]
+                        context["previous_displayed_reply"] = previous if self.build == "relay-stage07a" else previous[:2400]
                     try:
-                        plan, receipt = intelligence.analyze(self.provider, identity, selected, self.phase,
-                                                              order=order, task_context=context)
+                        analysis_turns = turns if self.grounded else selected
+                        plan, receipt = intelligence.analyze(self.provider, identity, analysis_turns, self.phase,
+                                                              order=order, task_context=context, grounded=self.grounded,
+                                                              lifecycle=self.lifecycle, service_planning=self.service_planning,
+                                                              complaint_management=self.complaint_management)
                         trace.update(analysis_run=receipt, analysis_id=receipt["request_id"],
                                      plan=plan.model_dump(), analysis=intelligence.projection(plan, order))
+                        if self.grounded:
+                            trace["analysis"]["complaint_relations"] = intelligence.complaint_relations(plan, analysis_turns)
                     except intelligence.InterpretationRejected as error:
                         trace.update(analysis_issue="interpretation_rejected", analysis_run=error.response)
                     except Exception as error:
@@ -140,11 +160,20 @@ class TaskAwareRelayChat(RelayPilotChat):
                 if not self.stage(session, operation, object_id, "generating", "正在整理答复…"):
                     return self.finish_turn(session, operation, object_id, scope, trace, suppress=True)
                 options = dict(route=decision, locale=locale, channel="chat", plan=trace.get("plan"),
-                               task_context=task)
+                               task_context=task, scoped_writer=self.scoped_writer, fidelity=self.fidelity,
+                               claim_contract=self.claim_guard is not None)
                 try:
                     outcome = intelligence.compose(self.provider, identity, [current], facts, self.phase, **options)
                     first = outcome["raw"].strip()
-                    issue = self.reply_issue(first, selected, facts, route=decision)
+                    if self.fidelity:
+                        from src.application.relay_response_fidelity import adjudicate, inspect
+
+                        checker = self.claim_guard or adjudicate
+                        verdict = checker(first, turns, facts, decision, "chat", locale, order, self.reply_issue)
+                        trace["fidelity"] = verdict.trace()
+                        first, issue = verdict.text, verdict.issue
+                    else:
+                        issue = self.reply_issue(first, selected, facts, route=decision)
                     trace["reply_run"] = outcome
                     if issue in intelligence.REWRITE_GUIDANCE:
                         trace.update(first_reply_run=outcome, first_output_issue=issue)
@@ -152,15 +181,35 @@ class TaskAwareRelayChat(RelayPilotChat):
                                                        rewrite=issue, **options)
                         trace["reply_run"] = outcome
                         first = outcome["raw"].strip()
-                        issue = self.reply_issue(first, selected, facts, route=decision)
+                        if self.fidelity:
+                            verdict = checker(first, turns, facts, decision, "chat", locale, order, self.reply_issue)
+                            trace["fidelity_after_rewrite"] = verdict.trace()
+                            first, issue = verdict.text, verdict.issue
+                        else:
+                            issue = self.reply_issue(first, selected, facts, route=decision)
                     trace["output_issue"] = issue
                     if not issue:
-                        reply = first
+                        completed, adjustment = self.complete_reply(first, facts, task, locale, route=decision)
+                        adjusted_issue = None
+                        if adjustment and self.claim_guard:
+                            from src.application.relay_claim_verification import inspect as inspect_claims
+
+                            adjusted_issue = inspect_claims(completed, turns, facts, decision, "chat", order, self.reply_issue)[2]
+                        elif adjustment:
+                            adjusted_issue = (inspect(completed, turns, facts, decision, "chat", order, self.reply_issue)[0]
+                                              if self.fidelity else self.reply_issue(completed, selected, facts, route=decision))
+                        if adjustment and not adjusted_issue:
+                            trace["draft_adjustment"] = adjustment
+                            reply = completed
+                        else:
+                            reply = first
                 except Exception as error:
                     trace["output_issue"] = type(error).__name__
             elif self.provider:
                 trace["output_issue"] = trace.get("analysis_issue") or "object_conflict"
-            trace.update(reply=reply, draft_source="model" if reply != fallback else "task_record_reply",
+            source = "model" if reply != fallback else "task_record_reply"
+            reply = self.deliver(facts, decision, reply, locale)
+            trace.update(reply=reply, draft_source=source,
                          service_result=decision["route"] if decision["route"] != "direct" else "answered")
         except Exception as error:
             LOGGER.warning("Task-aware turn unavailable (%s)", type(error).__name__)

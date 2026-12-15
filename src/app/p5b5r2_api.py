@@ -32,12 +32,17 @@ def state_for(store,case_id):
         else:state.update('customer' if message['role']=='customer' else 'assistant',body)
     return state
 
-def relay_read_sources(trace):
+def relay_read_sources(trace, *, stage01=False):
     labels = {
         "return_shipment_status": "退件物流", "get_return_authorization": "寄回方式",
         "get_return_postage": "退货运费", "refund_status": "退款进度",
         "payment_record_scope": "账单核对范围", "get_order_status": "订单状态",
     }
+    if stage01:
+        labels.update({
+            "item": "订单商品", "catalog": "商品资料", "shipment": "分包运单",
+            "inventory": "门店库存", "policy": "模拟售后规则", "context": "模拟历史记录",
+        })
     order = trace.get("bound_order")
     return [
         dict(id=f"relay-read-{i}", label=labels.get(fact.get("tool"), "订单核查"), body=fact["text"],
@@ -253,11 +258,23 @@ def create(db_path, *, web_directory=None, evidence=None, live_driver=None, revi
             result['local_events']=initial+operational
         result['conversation_state']=state.extract()
         result['timeline']=[dict(role=m['role'],body=m['text'],source='source_context_not_delivery_receipt') for m in state.messages]
-        relay_run = c['run'].metadata.get('relay_pilot')
+        metadata = c['run'].metadata
+        relay_run = metadata.get('relay_pilot')
+        stage01 = metadata.get('evidence_identity') == 'STAGE01_AUTHORED_REFERENCE'
         if relay_run:
-            result['sources'][1:1] = relay_read_sources(relay_run)
+            result['sources'][1:1] = relay_read_sources(relay_run, stage01=stage01)
             if relay_run.get('output_issue'):
                 result['source_label'] = '查询记录已保留 · 本次回复需人工补充'
+        if stage01:
+            reference = metadata['corpus_reference']
+            letter = {
+                'independent_authored': '项目自拟来信',
+                'abcd_roleplay_adaptation': '角色扮演改编来信',
+                'ecomstage_translated_dialogue_adaptation': '译后客服对话改编来信',
+            }.get(reference['kind'], '项目自拟来信')
+            result['source_label'] = f'Stage 01 · {letter}与审读参考' if 'partition' in reference else 'Stage 01 · 项目自拟邮件与审读参考'
+            result['sources'][0]['label'] = letter
+            result['corpus_reference'] = reference
         result['live_dispatch']='EXPLICIT_NEW_MAIL_ONLY'
         followup_allowed = getattr(live_driver, 'followup_allowed', None)
         if followup_allowed is not None:

@@ -33,10 +33,14 @@ def locale_for(turns):
 
 
 def read_context(provider, identity, email, turns, phase, order, material, *,
-                 channel, subject=None, strict=False, staff_replies=(), edited=None):
+                 channel, subject=None, strict=False, staff_replies=(), edited=None, grounded=False, lifecycle=False,
+                 evidence_store=None, service_planning=False, complaint_management=False):
     locale = locale_for(turns[-1:])
     try:
-        plan, interpretation = intelligence.analyze(provider, identity, turns, phase, order=order, subject=subject, staff_replies=staff_replies)
+        plan, interpretation = intelligence.analyze(provider, identity, turns, phase, order=order, subject=subject,
+                                                       staff_replies=staff_replies, grounded=grounded, lifecycle=lifecycle,
+                                                       service_planning=service_planning,
+                                                       complaint_management=complaint_management)
     except intelligence.InterpretationRejected as failure:
         plan, interpretation, issue = None, failure.response, "interpretation_rejected"
     except BudgetStopped:
@@ -67,13 +71,32 @@ def read_context(provider, identity, email, turns, phase, order, material, *,
         facts, decision = relay_service.serve(order, plan.needs, material=material, unavailable=unavailable,
             human_requested=legacy.explicit_human_request(turns[-1]), edited=edited, current_text=turns[-1],
             service_complaint_quotes=[i.evidence for i in plan.issues
-                                      if i.kind == "complaint" and i.source in ("support", "store")])
-    return dict(analysis=analysis, plan=plan.model_dump() if plan else None,
+                                      if i.kind == "complaint" and i.source in ("support", "store")
+                                      and getattr(i, "state", "current") == "current"])
+    if evidence_store is not None and service_planning:
+        from src.application.relay_service_plan import finalize
+
+        facts, decision = finalize(evidence_store, order, {}, turns[-1], plan, facts, decision,
+                                   channel="email", subject=subject)
+    elif evidence_store is not None and plan is not None:
+        from src.application.relay_response_fidelity import appointment_lookup
+
+        appointment = appointment_lookup(evidence_store, order, turns[-1], subject=subject)
+        if appointment is not None:
+            facts.append(appointment)
+            # A status lookup and an explicit request to create a service case are different.
+            if decision["route"] == "confirm" and not any(n.kind == "complaint" and n.mode == "request"
+                                                          for n in plan.needs):
+                decision = dict(decision, route="direct", intent=None)
+    trace = dict(analysis=analysis, plan=plan.model_dump() if plan else None,
                 analysis_run=interpretation, analysis_issue=issue, service_facts=facts,
                 decision=decision, locale=locale)
+    if grounded:
+        trace["complaint_relations"] = intelligence.complaint_relations(plan, turns)
+    return trace
 
 
-def draft(provider, identity, trace, turns, phase, channel, subject=None, *, strict=False, staff_replies=()):
+def draft(provider, identity, trace, turns, phase, channel, subject=None, *, strict=False, staff_replies=(), fidelity=False, order=None, claim_guard=None):
     facts, decision, locale = trace["service_facts"], trace["decision"], trace["locale"]
     outcome, failure = None, trace["analysis_issue"]
     if not failure:
@@ -90,16 +113,29 @@ def draft(provider, identity, trace, turns, phase, channel, subject=None, *, str
     if not failure:
         try:
             options = dict(route=decision, locale=locale, channel=channel, subject=subject, plan=trace["plan"],
-                           staff_replies=staff_replies)
+                           staff_replies=staff_replies, fidelity=fidelity, claim_contract=claim_guard is not None)
             outcome = intelligence.compose(provider, identity, turns, facts, phase, **options)
             text = outcome["raw"].strip()
-            failure = intelligence.stop_reason(text, turns, facts, route=decision, channel=channel)
+            if fidelity:
+                from src.application.relay_response_fidelity import adjudicate
+
+                checker = claim_guard or adjudicate
+                verdict = checker(text, turns, facts, decision, channel, locale, order)
+                trace["fidelity"] = verdict.trace()
+                text, failure = verdict.text, verdict.issue
+            else:
+                failure = intelligence.stop_reason(text, turns, facts, route=decision, channel=channel)
             if failure in intelligence.REWRITE_GUIDANCE:
                 # A completed, rejected output can be rewritten once with the same authorized evidence.
                 trace.update(first_reply_run=outcome, first_output_issue=failure)
                 outcome = intelligence.compose(provider, identity, turns, facts, phase, rewrite=failure, **options)
                 text = outcome["raw"].strip()
-                failure = intelligence.stop_reason(text, turns, facts, route=decision, channel=channel)
+                if fidelity:
+                    verdict = checker(text, turns, facts, decision, channel, locale, order)
+                    trace["fidelity_after_rewrite"] = verdict.trace()
+                    text, failure = verdict.text, verdict.issue
+                else:
+                    failure = intelligence.stop_reason(text, turns, facts, route=decision, channel=channel)
         except BudgetStopped:
             if strict:
                 raise
@@ -226,6 +262,13 @@ def quality_with_verified_dates(inherited, run, data, reply, accepted):
 
 
 class RelayPilotMail:
+    grounded = False
+    lifecycle = False
+    fidelity = False
+    claim_guard = None
+    service_planning = False
+    complaint_management = False
+
     def __init__(self, provider, orders, cases, phase, *, sandbox_intake=False):
         self.provider = provider
         self.orders = orders
@@ -238,10 +281,13 @@ class RelayPilotMail:
         report = self.provider.report()
         enabled = (bool(self.cases or self.sandbox_intake) and not report["sealed"]
                    and report["requests"] < report["request_cap"])
-        return dict(enabled=enabled, remaining_requests=report["request_cap"]-report["requests"],
+        replay = getattr(self.provider, "replay", False)
+        scope = "Stage 04A 已保存模型响应" if replay else (
+            "Relay Store 模拟客户邮箱" if self.sandbox_intake else "Relay Store 授权开发样本")
+        return dict(enabled=enabled, replay=replay, remaining_requests=report["request_cap"]-report["requests"],
                     remaining_cny=report["fee_cap_cny"]-report["peak_accounted_cny"],
                     provider_cap=report["request_cap"],
-                    scope="Relay Store 模拟客户邮箱" if self.sandbox_intake else "Relay Store 授权开发样本",
+                    scope=scope,
                     orders=self.orders.order_cards(self.orders) if self.sandbox_intake else [],
                     halted=None if enabled else "本轮付费派发关闭")
 
@@ -312,11 +358,17 @@ class RelayPilotMail:
             subject=subject, body=email.body, order=order["id"] if order else None,
             admission=admission, context=context_hash))
         identity = f"mail:p1:{operation_id}"
+        integrated = getattr(self, "build", None) == "relay-stage07a"
+        strict_transport = not integrated
         trace = read_context(self.provider, identity, email, turns, self.phase, order, None,
-                             channel="email", subject=subject, strict=True, staff_replies=staff_replies)
+                             channel="email", subject=subject, strict=strict_transport, staff_replies=staff_replies,
+                             grounded=self.grounded, lifecycle=self.lifecycle,
+                             evidence_store=self.orders if self.fidelity else None,
+                             service_planning=self.service_planning, complaint_management=self.complaint_management)
         trace.update(input_scope=admission, bound_order=order["id"] if order else None,
                      provider_staff_hashes=[digest(text) for text in staff_replies])
-        draft(self.provider, identity, trace, turns, self.phase, "email", subject, strict=True, staff_replies=staff_replies)
+        draft(self.provider, identity, trace, turns, self.phase, "email", subject, strict=strict_transport,
+              staff_replies=staff_replies, fidelity=self.fidelity, order=order, claim_guard=self.claim_guard)
         started = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         interpretation, reply = trace["analysis_run"], trace["reply_run"]
         rid = reply["request_id"] if reply else digest([identity, email.body])
@@ -329,8 +381,12 @@ class RelayPilotMail:
             dataset_role="SOURCE_GROUNDED_DEVELOPMENT", annotation_status="AI_PROVISIONAL_NOT_HUMAN_GOLD"))
         fact_draft = trace.get("draft_source") == "billing_facts"
         arm = "Relay Store 账单核对草稿" if fact_draft else "Relay Store 候选"
-        config = result.config.model_copy(update=dict(prompt_version=intelligence.BUILD,
-            parameters=dict(result.config.parameters, arm=arm, product_build=intelligence.BUILD,
+        build = ("relay-stage06a" if self.complaint_management else "relay-stage05a" if self.service_planning else "relay-stage04b-r1" if self.claim_guard else "relay-stage04b" if self.fidelity else "relay-stage04a-r1" if self.lifecycle else
+                 "relay-stage04a" if self.grounded else intelligence.BUILD)
+        if integrated:
+            build = self.build
+        config = result.config.model_copy(update=dict(prompt_version=build,
+            parameters=dict(result.config.parameters, arm=arm, product_build=build,
                             context_hash=context_hash, product_transport="bounded_deepseek", source="relay_pilot_mail")))
         metadata = dict(result.metadata, relay_pilot=trace)
         if fact_draft:

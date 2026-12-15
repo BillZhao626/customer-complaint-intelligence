@@ -137,10 +137,7 @@ class RelayLedger:
 
     def invoke(self, identity, stage, messages, *, phase, tool=None):
         binding={"tool":tool,"messages":messages,"model":MODEL,"output_cap":OUTPUT_CAP}
-        bound=len(packed(binding).encode())+1000
-        if bound>INPUT_BOUND:
-            raise BudgetStopped("Pilot input exceeds its conservative token bound")
-        reserve=bound*PEAK_MISS+OUTPUT_CAP*PEAK_OUT
+        reserve=self.reserve(binding)
         rid,cached=self.begin(identity,binding,stage,phase,reserve)
         if cached is not None:
             return cached
@@ -152,12 +149,15 @@ class RelayLedger:
             parts=[]
             first_ms=None
             tool_args=None
+            native_tool_message=None
             if tool:
                 result=self.chat.bind_tools([tool],tool_choice=tool["function"]["name"]).invoke(messages)
-                item,= result.tool_calls
-                if item["name"] != tool["function"]["name"]:
+                if getattr(self, "preserve_tool_message", False):
+                    native_tool_message = result.model_dump(mode="json")
+                if len(result.tool_calls) == 1 and result.tool_calls[0]["name"] == tool["function"]["name"]:
+                    tool_args=result.tool_calls[0]["args"]
+                elif native_tool_message is None:
                     raise ValueError("Unrecognized analysis tool")
-                tool_args=item["args"]
                 usage=result.usage_metadata or {}
                 provider_id=result.response_metadata.get("id") or result.id
                 actual_model=result.response_metadata.get("model_name") or MODEL
@@ -174,6 +174,8 @@ class RelayLedger:
             result=dict(request_id=rid,provider_id=provider_id,model=actual_model,raw="".join(parts),
                         tool_args=tool_args,body_deltas=len(parts),first_delta_ms=first_ms,
                         elapsed_ms=round(1000*(perf_counter()-start),1),usage=usage)
+            if native_tool_message is not None:
+                result["native_tool_message"] = native_tool_message
             cost=None
             if "input_tokens" in usage and "output_tokens" in usage:
                 inputs=usage["input_tokens"]
@@ -185,6 +187,12 @@ class RelayLedger:
         except Exception as error:
             self.fail(rid,error)
             raise
+
+    def reserve(self, binding):
+        bound = len(packed(binding).encode()) + 1000
+        if bound > INPUT_BOUND:
+            raise BudgetStopped("Pilot input exceeds its conservative token bound")
+        return bound * PEAK_MISS + OUTPUT_CAP * PEAK_OUT
 
     def report(self):
         with self.db() as db:

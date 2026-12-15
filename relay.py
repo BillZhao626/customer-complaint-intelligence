@@ -9,7 +9,7 @@ from src.infrastructure.relay_store import RelayStore
 from src.application.relay_pilot import RelayPilotChat, RelayPilotMail, quality_with_verified_dates
 
 def create_relay(folder, port=8792, *, provider=None, eligible=(), phase="relay_browser", sandbox_mail=False,
-                 return_demo=False, chat_cls=RelayPilotChat):
+                 return_demo=False, chat_cls=RelayPilotChat, mail_cls=RelayPilotMail):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
     retail = RelayStore(folder / "chat.sqlite3")
@@ -18,7 +18,7 @@ def create_relay(folder, port=8792, *, provider=None, eligible=(), phase="relay_
     for case in eligible:
         if case["order_id"] not in retail:
             raise ValueError(f"{case['id']} has no bound demo order")
-    mail_driver = RelayPilotMail(provider, retail, eligible, phase, sandbox_intake=sandbox_mail) if provider else None
+    mail_driver = mail_cls(provider, retail, eligible, phase, sandbox_intake=sandbox_mail) if provider else None
     review = create_review(folder / "mail.sqlite3", port,live_driver=mail_driver)
     inspector=review.state.store.quality_inspector
     review.state.store.quality_inspector = lambda run,data,reply,accepted: quality_with_verified_dates(

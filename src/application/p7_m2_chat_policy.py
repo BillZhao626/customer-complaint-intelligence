@@ -244,6 +244,12 @@ def call_model(provider, identity, stage, messages, input_hash, phase, *, protoc
 def bridge_run(ticket):
     email = EmailInput.model_validate(ticket["email"])
     analysis = ticket.get("analysis")
+    relations = None
+    if analysis and "complaint_relations" in analysis:
+        # Keep the case's historical strict analysis schema. The original relation
+        # spans remain available in ticket context and dedicated run metadata.
+        analysis = dict(analysis)
+        relations = analysis.pop("complaint_relations")
     at = ticket["created"]
     rid = str(uuid5(NAMESPACE_URL, "p7-chat:" + ticket["id"]))
     scope = ticket["intent"]
@@ -261,9 +267,11 @@ def bridge_run(ticket):
     params = dict(run.config.parameters, product_transport="bounded_deepseek" if ticket["live"] else "offline_mock_http",
                   product_build=BUILD, arm="客户聊天", source="chat")
     config = run.config.model_copy(update=dict(prompt_version=BUILD, parameters=params))
+    metadata = dict(run.metadata, chat_ticket=ticket["id"], evidence_identity="CHAT_PROJECTION_WITH_LOCAL_DRAFT")
+    if relations is not None:
+        metadata["complaint_relations"] = relations
     return run.model_copy(update=dict(config=config, cohort_id=config.cohort_id,
-        idempotency_key=idempotency_key(email, config), metadata=dict(run.metadata, chat_ticket=ticket["id"],
-        evidence_identity="CHAT_PROJECTION_WITH_LOCAL_DRAFT")))
+        idempotency_key=idempotency_key(email, config), metadata=metadata))
 
 
 def decode_analysis(receipt, email):

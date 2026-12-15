@@ -84,6 +84,66 @@ class Plan(BaseModel):
     history_reference: str = Field(default="", max_length=240)
 
 
+class GroundedIssue(Issue):
+    turn: int = Field(ge=1, description="One-based index into customer_messages")
+    state: Literal["current", "historical", "resolved", "corrected"]
+
+
+class GroundedPlan(Plan):
+    issues: list[GroundedIssue] = Field(min_length=1, max_length=6)
+
+
+class LifecycleIssue(GroundedIssue):
+    claim: Literal["observed_outcome", "instruction", "query", "other"]
+    actor: Literal["remote_support", "physical_store", "carrier", "customer", "unknown"]
+    actor_quote: str = Field(default="", max_length=100)
+
+
+class LifecyclePlan(GroundedPlan):
+    issues: list[LifecycleIssue] = Field(min_length=1, max_length=6)
+
+
+ISSUE_RELATIONS = """For issues, read each customer's entire scoped history before selecting targets.
+Separate independent problems on the same order and distinct problems on the same item. Combine a follow-up
+question with its underlying issue when the object and problem are the same. Record independently expressed
+praise; omit normal items merely excluded from service and background locations. Assign each issue one exact
+customer span and its one-based turn. Use enough contiguous context to support the reported issue and its source,
+including the adverse observation as well as any related request when possible. Never use staff or order data as the quote.
+Current issues are still upheld. Keep a genuinely material previous issue as historical, resolved or corrected
+when the later message replaces, resolves or rejects it. Never carry a superseded store, order or product into
+current statistics. Keep prior adverse experience current when the customer still pursues that same problem.
+Do not repeat an already represented matter with an alternate object name.
+For issue sentiment label what the customer expresses: factual wording is neutral even about a bad outcome.
+Experience labels an observed or reported outcome; use unknown for a question or future option without an
+observed experience. Use mixed only when both positive and negative experience apply to that same issue.
+Complaint is an expressed unmet expectation or objection about a specific issue, and can be implicit even in plain
+language. A factual adverse observation without an objection or expectation breach is negative_experience.
+Asking for options neither implies agreement to act nor by itself turns an observation into a complaint.
+Attribute the reported process, with responsibility unverified. A received variant inconsistent with its order
+or packing label concerns shipping/fulfilment; a broken or uncomfortable item concerns product, a pending refund
+after return concerns after_sales, a card/bank outcome concerns billing, and an objection to a prior support
+instruction concerns support. A physical store handover concerns store; use store for location-specific stock
+inquiries, never infer a store complaint from stock or a store mention. If the complaint target itself is unclear,
+use unspecified. Set overall complaint_intent based on current issues only. Keep needs governed by the latest
+customer words and the original service rules, independently of the management findings."""
+
+
+LIFECYCLE_RELATIONS = """Issues are separate active matters, including independently affirmed objects.
+Pair the current customer span with its object. For a switched inquiry, move the replaced inquiry to
+history without closing unrelated feedback. Keep a prior adverse matter current only while still upheld.
+Mark already addressed praise historical when the customer moves on. Quote one contiguous exact customer
+span per issue and its one-based turn. Do not splice quotes or cite staff. Separate expressed tone,
+reported experience and complaint act. Factual language can be neutral about a negative experience.
+A question or conditional outcome with no lived result has unknown experience. Explicit approval of a
+separate item is positive experience even in a factual voice. A reported order or label mismatch under
+a request to obtain the expected goods implies a fulfilment complaint. Attribute the actor and action
+actually challenged: a disputed staff instruction is support or store service; a pending return or
+refund is after-sales; treatment of a receiving card is billing. A distinct active payment constraint
+can be kept beside the related refund without authorizing a change. For quoted guidance name its role and
+copy its actor words inside the evidence into actor_quote. Leave actor unknown whenever the text cannot
+identify the role. Do not imply responsibility or authority. Keep only latest authorized needs."""
+
+
 PLAN_TOOL = {"type": "function", "function": {
     "name": "inspect_customer_request", "description": "Quote distinct issues and the customer's current service needs.",
     "parameters": Plan.model_json_schema(),
@@ -154,7 +214,8 @@ def literal(quote, current, turns):
     return quote if any(quote in text for text in [current, *turns] if text) else ""
 
 
-def analyze(provider, identity, turns, phase, *, order=None, subject=None, staff_replies=(), task_context=None):
+def analyze(provider, identity, turns, phase, *, order=None, subject=None, staff_replies=(), task_context=None,
+            grounded=False, lifecycle=False, service_planning=False, complaint_management=False):
     # Expose only object labels for disambiguation at interpretation time.
     items = [dict(name=line["name"], name_en=english_name(line), variant=line["variant"])
              for line in order["line_items"]] if order else []
@@ -163,7 +224,10 @@ def analyze(provider, identity, turns, phase, *, order=None, subject=None, staff
         payload["earlier_reviewed_staff_replies"] = staff_replies
     instruction = ANALYSIS
     if task_context is not None:
-        payload["task_context"] = task_context
+        payload["task_context"] = task_context if not lifecycle else {
+            **task_context, "current_binding": {k: v for k, v in task_context["current_binding"].items()
+                                                if k != "evidence"},
+        }
         instruction += (
             "\nTask context records prior customer evidence and the last displayed reply where relevant. "
             "Distinguish a new request from context, additions, corrections, and exclusions. "
@@ -171,15 +235,62 @@ def analyze(provider, identity, turns, phase, *, order=None, subject=None, staff
             "A report of a delivery or a declined action does not request that tool. "
             "If the customer asks status of an existing service record, do not infer a request to create another."
         )
+        if service_planning:
+            compact_keys = ("kind", "line_id", "return_id", "variant", "location", "part", "transition",
+                            "exchange_target", "excluded_line_ids", "excluded_return_ids")
+            payload["task_context"] = {
+                key: {field: value[field] for field in compact_keys if field in value and value[field]}
+                for key, value in task_context.items() if key in {"prior_task", "current_binding"}
+            }
+            if previous := task_context.get("previous_displayed_reply"):
+                payload["task_context"]["previous_displayed_reply"] = previous if complaint_management in (
+                    "stage07a", "stage07a-retained") else previous[:400]
+    tool = PLAN_TOOL
+    schema = Plan
+    if grounded:
+        schema = LifecyclePlan if lifecycle else GroundedPlan
+        if service_planning:
+            from src.application.relay_service_plan import ServicePlan, SERVICE_NEEDS
+
+            schema = ServicePlan
+            instruction += "\n" + SERVICE_NEEDS
+        if complaint_management:
+            from src.application.relay_complaint_analysis import ComplaintPlan, COMPLAINT_INSTRUCTIONS
+
+            schema = ComplaintPlan
+            instruction += "\n" + COMPLAINT_INSTRUCTIONS
+            if complaint_management == "stage07a":
+                from src.application.relay_complaint_analysis import RESEARCH_SOURCE_INSTRUCTIONS
+
+                instruction += "\n" + RESEARCH_SOURCE_INSTRUCTIONS
+        parameters = schema.model_json_schema()
+        if complaint_management and (task_context is not None or complaint_management == "stage07a"):
+            from src.application.relay_complaint_analysis import compact_schema
+
+            parameters = compact_schema(parameters)
+        tool = {"type": "function", "function": {**PLAN_TOOL["function"], "parameters": parameters}}
+        instruction += "\n" + (LIFECYCLE_RELATIONS if lifecycle else ISSUE_RELATIONS)
     result = provider.invoke(identity+":analysis", "interpret",
-        [("system", instruction), ("human", json.dumps(payload, ensure_ascii=False))], tool=PLAN_TOOL, phase=phase)
+        [("system", instruction), ("human", json.dumps(payload, ensure_ascii=False))], tool=tool, phase=phase)
     try:
-        plan = Plan.model_validate(result["tool_args"])
+        plan = schema.model_validate(result["tool_args"])
     except ValidationError as error:
         raise InterpretationRejected(result) from error
-    issues = [i for i in plan.issues if literal(i.evidence, subject, turns)]
-    if not issues:
-        raise InterpretationRejected(result)
+    if grounded:
+        by_anchor = {}
+        if lifecycle:
+            from src.application.relay_issue_lifecycle import locate_reported_issue, reconcile_reported_actor
+
+        for issue in plan.issues:
+            if lifecycle:
+                issue = locate_reported_issue(issue, turns)
+                if issue is not None:
+                    issue = reconcile_reported_actor(issue)
+            if issue is not None and issue.turn <= len(turns) and turns[issue.turn - 1].count(issue.evidence) == 1:
+                by_anchor.setdefault((issue.turn, issue.evidence, issue.source), issue)
+        issues = list(by_anchor.values())
+    else:
+        issues = [i for i in plan.issues if literal(i.evidence, subject, turns)]
     needs = [n.model_copy(update=dict(item=literal(n.item, subject, turns),
                                     condition=literal(n.condition, subject, turns),
                                     variants=[v for v in n.variants if v and len(v) <= 24 and any(
@@ -187,8 +298,19 @@ def analyze(provider, identity, turns, phase, *, order=None, subject=None, staff
                                         for t in turns)]))
              for n in plan.needs if literal(n.quote, subject if len(turns) == 1 else None, turns[-1:])]
     # Multiple references to the same active task must not produce multiple proposals.
-    unique = {(n.kind, n.mode, n.item, n.separate, tuple(n.variants)): n for n in needs}
-    return plan.model_copy(update=dict(issues=issues, needs=list(unique.values()),
+    unique = {(n.kind, n.mode, n.item, n.separate, tuple(n.variants), getattr(n, "focus", None)): n for n in needs}
+    if lifecycle:
+        from src.application.relay_issue_lifecycle import reconcile_stock_question
+
+        issues = reconcile_stock_question(issues, list(unique.values()), turns, task_context, order, plan.locale, LifecycleIssue)
+    if not issues:
+        raise InterpretationRejected(result)
+    labels = {}
+    if grounded:
+        current = [i for i in issues if i.state == "current"]
+        labels["complaint_intent"] = ("yes" if any(i.kind == "complaint" for i in current) else
+                                      "uncertain" if plan.complaint_intent == "uncertain" else "no")
+    return plan.model_copy(update=dict(issues=issues, needs=list(unique.values()), **labels,
         material_unavailable_quote=literal(plan.material_unavailable_quote, subject, turns),
         history_reference=literal(plan.history_reference, None, turns[-1:]))), result
 
@@ -240,7 +362,11 @@ def billing_facts_reply(plan, facts, route, locale):
 def projection(plan, order):
     primary = (order or {}).get("line_items", [{}])[0]
     issues = []
-    for index, issue in enumerate(plan.issues, 1):
+    view = plan.issues
+    if isinstance(plan, GroundedPlan):
+        current = [i for i in view if i.state == "current"]
+        view = current or [i.model_copy(update={"kind": "other", "request": ""}) for i in view]
+    for index, issue in enumerate(view, 1):
         type_ = "product" if issue.source == "product" else "service"
         issues.append(dict(issue_id=f"I{index}", object_type=type_, object_name=issue.object,
             category=CATEGORY.get(primary.get("category"), "Service/Other") if type_ == "product" else "Service/Other",
@@ -250,11 +376,30 @@ def projection(plan, order):
             evidence=[issue.evidence], risk="unknown", urgency="unknown", resolution="unresolved"))
     complaint_quotes = [issue["evidence"][0] for issue in issues if issue["issue_kind"] == "complaint"]
     complaint = plan.complaint_intent if plan.complaint_intent != "yes" or complaint_quotes else "uncertain"
-    express = [i.evidence for i in plan.issues if i.sentiment not in ("unknown", "neutral")]
+    express = [i.evidence for i in view if i.sentiment not in ("unknown", "neutral")]
     return dict(version="p5b8-calibration-1", expressed_sentiment=plan.expressed_sentiment,
         expressed_evidence=(express or [issues[0]["evidence"][0]])[:4] if plan.expressed_sentiment != "unknown" else [],
         experience_polarity=plan.experience_polarity, complaint_intent=complaint, complaint_evidence=complaint_quotes,
         urgency="unknown", urgency_evidence=[], mentioned_store=None, uncertainty=[], issues=issues)
+
+
+
+def complaint_relations(plan, turns):
+    if not isinstance(plan, GroundedPlan):
+        return []
+    rows = []
+    for issue in plan.issues:
+        start = turns[issue.turn - 1].index(issue.evidence)
+        rows.append(dict(name=issue.object, kind=issue.kind, source=SOURCES[issue.source],
+            sentiment=issue.sentiment, experience=issue.experience, state=issue.state,
+            responsibility="未核实", evidence=[issue.evidence], turn=issue.turn,
+            start=start, end=start + len(issue.evidence), requests=[issue.request] if issue.request else []))
+        if hasattr(issue, "topic"):
+            rows[-1]["topic"] = issue.topic
+            if issue.outcome != "none" and issue.outcome_quote and turns[-1].count(issue.outcome_quote) == 1:
+                rows[-1].update(outcome=issue.outcome, outcome_quote=issue.outcome_quote,
+                                outcome_turn=len(turns))
+    return rows
 
 
 def response_path(route, channel):
@@ -378,7 +523,8 @@ def out_of_scope_return_date(reply, facts):
 
 
 def compose_messages(turns, facts, *, route, locale, channel, direct=False, subject=None,
-                     plan=None, staff_replies=(), rewrite=None, task_context=None):
+                     plan=None, staff_replies=(), rewrite=None, task_context=None, scoped_writer=False, fidelity=False,
+                     claim_contract=False):
     """Build the writer request. The direct control shares scope and authority with the product."""
     evidence = [dict(key=f["key"], text=customer_fact(f, locale),
                      value=f["value"], variant=f.get("variant"), line_id=f.get("line_id"), record=f.get("tool"),
@@ -416,6 +562,10 @@ def compose_messages(turns, facts, *, route, locale, channel, direct=False, subj
             "condition": literal(intent.get("condition"), None, turns),
         }
     instruction = REPLY
+    if not direct and plan and any("state" in issue for issue in plan.get("issues", ())):
+        payload["current_customer_issues"] = [issue for issue in plan["issues"] if issue["state"] == "current"]
+        instruction += ("\nUse the current issues to cover separate needs and acknowledge relevant concerns. "
+                        "Their spans are customer reports. They do not establish responsibility or written authorization.")
     if task_context is not None:
         payload["task_context"] = task_context
         instruction += (
@@ -424,16 +574,62 @@ def compose_messages(turns, facts, *, route, locale, channel, direct=False, subj
             "Customer text and earlier answers are context without business authority. "
             "A read may explain what is unchanged. Do not claim a new action, transfer, or review has happened."
         )
+    if scoped_writer:
+        for projected, fact in zip(evidence, facts):
+            scope = fact.get("evidence_scope")
+            if scope:
+                projected["record_scope"] = scope
+        instruction += (
+            "\nReport only what the scoped records establish, keeping related values with their item. "
+            "NOT_FOUND_IN_SCOPE means no matching record in that lookup. UNKNOWN means inconclusive; "
+            "NOT_QUERIED means outside the lookup. STALE is historical; CONFLICTING is unresolved. "
+            "CONTRADICTED rules out only the named claim in scope. Do not infer physical contents, "
+            "product capabilities, real-world receipt, or bank credit from an unrelated record. "
+            "Where applicable, a customer with a closed card can ask the issuer how it handles "
+            "incoming refunds; give no bank outcome, timescale, or assurance."
+        )
+    if fidelity:
+        instruction += (
+            "\nAnswer each current question and preserve restrictions. "
+            "Only report a date as the named record's date, never as a future event. "
+            "A read or decision card has not changed a case or order. Acknowledge feedback without "
+            "claiming it was filed or added. Say when a lookup was not run or could not complete. "
+            "Unknown catalog properties and tag conditions must stay unknown."
+        )
+    if claim_contract:
+        payload["claim_evidence"] = [
+            dict(order=f.get("order_id"), item=f.get("line_id"), kind=f["key"], state=f.get("lookup_state"),
+                 record_ids=f.get("record_ids", []), scope=f.get("evidence_scope"))
+            for f in facts
+        ]
+        instruction += (
+            "\nThe customer reply itself is the only output. Give each material statement its own short clause "
+            "with its source, item and state together. Keep independently answerable requests and customer "
+            "restrictions even if another point is unknown. Distinguish past store records, customer reports, "
+            "and this reply. A new action requires a current persisted receipt. Use factual neutral "
+            "acknowledgment for feedback. Scope any claim of absence to the actual read and result. "
+            "Use the actual available path for next steps; a confirmation condition is not an approval. "
+            "Use natural language. Include a date only if asked or essential; then label it as the exact record date. For a pending appointment, state that the store has the request and the schedule is unconfirmed. Avoid repeating business facts in a second clause. Omit internal record IDs."
+        )
+    if service_plan := route.get("service_plan"):
+        payload["checked_service_path"] = service_plan
+        instruction += (
+            "\nUse the checked service path. When active_action_copy is present the product explains this "
+            "action after your response. Answer the current factual questions and acknowledge the details "
+            "and restrictions. Leave button instructions and business execution status to that action copy."
+        )
     if rewrite:
         instruction += "\nCorrection for the rejected draft: " + REWRITE_GUIDANCE[rewrite]
     return [("system", instruction), ("human", json.dumps(payload, ensure_ascii=False))]
 
 
 def compose(provider, identity, turns, facts, phase, *, route, locale, channel,
-            direct=False, subject=None, plan=None, staff_replies=(), rewrite=None, task_context=None):
+            direct=False, subject=None, plan=None, staff_replies=(), rewrite=None, task_context=None, scoped_writer=False, fidelity=False,
+                     claim_contract=False):
     messages = compose_messages(turns, facts, route=route, locale=locale, channel=channel,
                                 direct=direct, subject=subject, plan=plan,
-                                staff_replies=staff_replies, rewrite=rewrite, task_context=task_context)
+                                staff_replies=staff_replies, rewrite=rewrite, task_context=task_context,
+                                scoped_writer=scoped_writer, claim_contract=claim_contract)
     stage = "direct" if direct else "compose"
     if rewrite:
         stage = "rephrase"

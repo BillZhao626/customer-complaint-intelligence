@@ -11,6 +11,54 @@ def normalized(text):
     return re.sub(r"[\W_]+", "", text.casefold())
 
 
+def relation_row(texts, issue):
+    turn = issue["turn"]
+    if not 0 < turn <= len(texts):
+        return None
+    if texts[turn - 1][issue["start"]:issue["end"]] != issue["evidence"][0]:
+        return None
+    return issue
+
+
+def stage04a_mail(product, *, management=False, coverage=False):
+    for item in product.list_cases():
+        run = item["run"]
+        builds = {"relay-stage04a", "relay-stage04a-r1", "relay-stage04b", "relay-stage04b-r1"}
+        if management:
+            builds.update({"relay-stage05a", "relay-stage06a", "relay-stage07a"})
+        if run.config.parameters.get("product_build") not in builds:
+            continue
+        trace = run.metadata.get("relay_pilot", {})
+        # Stage 04A live dispatch admits exact single emails.
+        texts = [run.email.body]
+        rows = [row for issue in trace.get("complaint_relations", [])
+                if (row := relation_row(texts, issue)) is not None]
+        receipt = item.get("receipt") or {}
+        analysis_state = ("failed" if trace.get("analysis_issue") else
+                          "complete" if trace.get("plan") and trace.get("analysis_run") else "unavailable")
+        yield dict(id=item["case_id"], channel="email", label=run.email.subject, order_id=trace.get("bound_order"),
+                   message_count=1, texts=texts,
+                   kind=feedback_kind(rows), status=item["state"], analysis_mode="model" if rows else "unknown",
+                   sentiment=(trace.get("analysis") or {}).get("expressed_sentiment", "unknown"),
+                   service_result=trace.get("service_result"), analysis_version=trace.get("analysis_run", {}).get("request_id")
+                       if trace.get("analysis_run") else None,
+                   issues=rows, linked_case=item["case_id"], ticket=None, verification=None,
+                   **(dict(analysis_state=analysis_state, analysis_issue=trace.get("analysis_issue"))
+                      if coverage else {}),
+                   receipt=receipt.get("receipt_id"), resolved=False)
+
+
+def feedback_kind(issues):
+    active = [issue for issue in issues if issue.get("state", "current") == "current"]
+    if any(i["kind"] == "complaint" for i in active):
+        return "complaint"
+    if any(i["experience"] == "negative" for i in active):
+        return "negative_experience"
+    if any(i["kind"] == "praise" for i in active) and not any(i["kind"] == "inquiry" for i in active):
+        return "praise"
+    return "inquiry" if active else "unknown"
+
+
 def project(chat):
     with chat.connect() as db:
         db.execute("BEGIN")
@@ -53,35 +101,55 @@ def project(chat):
                 "praise" if re.search(r"表扬|感谢|谢谢|\bthank", raw, re.I) and
                 not re.search(r"但是|不过|投诉|破损|\bbut\b", raw, re.I)
                 else "inquiry" if issues or scope.get("route") == "direct" else "unknown")
+            shown = list(issues.values())
+            if analysis and "complaint_relations" in analysis:
+                shown = [row for issue in analysis["complaint_relations"]
+                         if (row := relation_row(texts, issue)) is not None]
+                category = feedback_kind(shown)
+            coverage = {}
+            if getattr(chat, "build", None) == "relay-stage07a":
+                analyzed_messages = scope.get("analysis_message_count", len(texts) if mode == "model" else 0)
+                state = ("incomplete" if analyzed_messages < len(texts) else "failed"
+                         if scope.get("analysis_issue") else "complete" if mode == "model" else "unavailable")
+                coverage = dict(analysis_state=state, analysis_issue=scope.get("analysis_issue"),
+                                business_execution=record.get("business"))
             rows.append(dict(
                 id=digest([session["id"], object_id])[:24], channel="chat",
+                order_id=object_id or None,
                 label=chat.orders[object_id]["label"] if object_id else "未绑定订单",
                 message_count=len(texts), texts=texts, kind=category, status=status, analysis_mode=mode,
                 sentiment=(analysis or {}).get("expressed_sentiment", "unknown"),
                 analysis_version=scope.get("analysis_id"), service_result=scope.get("service_result"), response_outcome=scope.get("last_outcome", "unknown"),
-                issues=list(issues.values()), linked_case=ticket["case_id"] if ticket else None,
+                issues=shown, linked_case=ticket["case_id"] if ticket else None,
                 ticket=ticket["id"] if ticket else None,
                 verification=record.get("verification", {}).get("text") if record.get("verification") else None,
-                receipt=record.get("receipt"), resolved=False))
+                receipt=record.get("receipt"), resolved=False, **coverage))
+    if getattr(chat, "grounded", False):
+        rows.extend(stage04a_mail(chat.product, management=getattr(chat, "complaint_management", False),
+                                 coverage=getattr(chat, "build", None) == "relay-stage07a"))
     return rows
 
 
-def overview(rows):
+def overview(rows, *, grounded=False):
     counts = Counter(row["kind"] for row in rows)
     states = Counter(row["status"] for row in rows)
     grouped = Counter()
+    members = {}
     for row in rows:
         if row["status"] == "withdrawn":
             continue
         for issue in row["issues"]:
-            if issue["kind"] == "complaint":
-                grouped[issue["source"]] += 1
+            if issue["kind"] == "complaint" and issue.get("state", "current") == "current":
+                source = issue["source"]
+                grouped[source] += 1
+                members.setdefault(source, set()).add(row["id"])
     return dict(
-        events=len(rows), counts=dict(counts), states=dict(states), complaint_sources=dict(grouped),
+        grounded=grounded, events=len(rows), counts=dict(counts), states=dict(states), complaint_sources=dict(grouped),
+        source_members={source: sorted(ids) for source, ids in members.items()},
         service_results=dict(Counter(row["service_result"] for row in rows if row["service_result"])),
         analyzed=sum(row["analysis_mode"] != "unknown" for row in rows),
         offline=sum(row["analysis_mode"] == "offline" for row in rows),
         reviewed=sum(bool(row["receipt"]) for row in rows),
-        mirrors=sum(bool(row["linked_case"]) for row in rows),
-        members=[{k: row[k] for k in ("id", "label", "message_count", "kind", "status", "analysis_mode")}
+        mirrors=sum(bool(row["linked_case"]) and row["channel"]=="chat" for row in rows),
+        members=[{k: row[k] for k in ("id", "label", "message_count", "kind", "status", "analysis_mode", "channel")}
                  for row in rows])

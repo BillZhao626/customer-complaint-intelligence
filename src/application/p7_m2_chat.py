@@ -186,6 +186,16 @@ class Chat:
                     LOGGER.warning("Chat review link pending (%s)", type(exc).__name__)
             return result
 
+    def confirm_intent(self, scope, payload):
+        if payload.get("exchange_hold"):
+            raise Conflict("本工作台没有可授权的换码预留。")
+
+    def supplement_ticket(self, db, ticket):
+        db.execute("""UPDATE chat_tickets SET record=json_set(
+            record, '$.verification', json('null'),
+            '$.supplement_count', coalesce(json_extract(record,'$.supplement_count'),0)+1)
+            WHERE id=?""", (ticket,))
+
     def apply_command(self, session, operation, revision, action, payload, material):
         hashed = digest([action, revision, payload])
         scheduled = None
@@ -224,10 +234,7 @@ class Chat:
                     if scope["ticket"]:
                         scope["route"] = "registered"
                         sync = scope["ticket"]
-                        db.execute("""UPDATE chat_tickets SET record=json_set(
-                            record, '$.verification', json('null'),
-                            '$.supplement_count', coalesce(json_extract(record,'$.supplement_count'),0)+1)
-                            WHERE id=?""", (sync,))
+                        self.supplement_ticket(db, sync)
                     else:
                         scheduled = self.queue_turn(db, session, state, operation)
             elif action == "bind":
@@ -297,6 +304,8 @@ class Chat:
             elif action in ("confirm", "human"):
                 if action == "confirm" and (scope["route"] != "confirm" or scope["ticket"]):
                     raise Conflict("confirmation expired")
+                if action == "confirm":
+                    self.confirm_intent(scope, payload)
                 if scope["ticket"]:
                     sync = scope["ticket"]
                     db.execute("UPDATE chat_tickets SET record=json_set(record,'$.want_human',json('true')) WHERE id=?",
@@ -471,6 +480,9 @@ class Chat:
                     actual["service_result"] = trace["service_result"]
                 actual["analysis"] = trace.get("analysis")
                 actual["analysis_id"] = trace.get("analysis_id")
+                if getattr(self, "build", None) == "relay-stage07a":
+                    actual["analysis_message_count"] = len(scope["texts"])
+                    actual["analysis_issue"] = trace.get("analysis_issue") or trace.get("error")
                 result = trace.get("decision") or {}
                 actual["route"] = result.get("route") if not trace.get("error") else None
                 actual["intent"] = result.get("intent", scope["intent"])
@@ -613,6 +625,8 @@ class Chat:
         return found["bytes"], found["media_type"]
 
     def staff_action(self, id, action, revision, operation, body, actor, checks=None):
+        if action == "reserve_exchange":
+            raise Conflict("本工作台没有启用换码预留。")
         with self.bridge_lock:
             row = self.record(id)
             ticket = row["record"]
