@@ -169,7 +169,7 @@ def compile_delta(raw, turns, spans, order, rows, excluded=(), *, subject=None):
     old=len(rows)
     needs,links,reads=[],[],[]
     limits=ground.constraints(spans,now,raw.limits)
-    actions,policy_clauses=context_links.bind_controls(raw,spans,current)
+    actions,control_clauses=context_links.bind_controls(raw,spans,current)
     if not rows and actions=={'staff_handoff'} and not any(d.role!='context' for d in raw.items):
         matched=[key for key,s in spans.items() if s['turn']==now and operations.handoff_request(s['quote'])]
         if len(matched)==1:
@@ -216,6 +216,9 @@ def compile_delta(raw, turns, spans, order, rows, excluded=(), *, subject=None):
         if candidate.subject=='product' and support.claimed_purchase(candidate,clause):
             accepted.add(id(candidate))
         elif owner:=(comparisons.get(id(candidate)) or support.question_purpose(candidate,clause,raw.items,spans)
+                     or support.introduced_incident(candidate,clause,raw.items,spans)
+                     or (not scope.acceptance(raw.items,spans,now,clause)
+                         and context_links.care_owner(candidate,clause,raw.items,spans))
                      or support.observation_link(candidate,clause,raw.items,spans,len(lines)==1)):
             linked_clauses.add(id(candidate))
             premises.setdefault(id(owner),[]).append(clause)
@@ -244,7 +247,9 @@ def compile_delta(raw, turns, spans, order, rows, excluded=(), *, subject=None):
             links.append(dict(reason='accepted_observation',evidence=disclaimer))
         if known_purchase or disclaimer:
             d=d.model_copy(update=dict(role='observation',subject='product',read='none'))
-        if support.limit_only(d,spans[d.clause],limits):
+        if (support.limit_only(d,spans[d.clause],limits) or
+                (not d.prior and d.change=='none' and d.subject in ('support','after_sales','unspecified')
+                 and d.role!='question' and ground.REFUSED_STEP.match(spans[d.clause]['quote']))):
             links.append(dict(reason='communication_constraint',quote=spans[d.clause]['quote']))
             continue
         if id(d) in linked_clauses:
@@ -273,9 +278,6 @@ def compile_delta(raw, turns, spans, order, rows, excluded=(), *, subject=None):
             span=intro
             links.append(dict(reason='incident_location',evidence=intro))
         title=context_links.header_evidence(d,subject,clause)
-        if context_links.care_context(d,clause,raw.items,spans):
-            links.append(dict(reason="care_context",quote=clause["quote"]))
-            continue
         if ground.incidental(d,clause) or context_links.wrapping_context(d,clause,raw.items,spans,rows[:old]):
             links.append(dict(reason='missing_context',quote=span['quote']))
             continue
@@ -313,7 +315,7 @@ def compile_delta(raw, turns, spans, order, rows, excluded=(), *, subject=None):
         prev=rows[d.prior-1] if 1<=d.prior<=old else None
         question=d.role=='question'
         if (d.role=='preference' and d.tone in ('positive','neutral') and 'exchange_entry' in actions
-                and target(current,d.target) and d.clause not in policy_clauses
+                and target(current,d.target) and d.clause in control_clauses
                 and not d.prior and d.change=='none'):
             # A selected option belongs to the control and does not attest to an experience.
             if clause not in limits:
@@ -338,8 +340,9 @@ def compile_delta(raw, turns, spans, order, rows, excluded=(), *, subject=None):
         if contact and rows:
             links.append(dict(reason='workflow_control',control='staff_handoff',quote=span['quote']))
             continue
-        if (question and d.read in ('exchange','procedure','none') and 'exchange_entry' in actions
-                and d.clause not in policy_clauses):
+        evidence_role=ground.proof_context(d,clause['quote'],turns) if question else None
+        if (question and d.read in ('exchange','procedure','none') and d.clause in control_clauses
+                and not evidence_role):
             links.append(dict(reason='workflow_control',quote=span['quote']))
             continue
         if d.prior in replacements and d.role=='complaint':
@@ -445,7 +448,6 @@ def compile_delta(raw, turns, spans, order, rows, excluded=(), *, subject=None):
                 prop='usage_history'
             if prop!=d.read:
                 links.append(dict(reason='question_scope',before=d.read,after=prop,quote=clause['quote']))
-            evidence_role=ground.proof_context(d,clause['quote'],turns)
             if evidence_role=='offered':
                 links.append(dict(reason='offered_evidence_not_received',quote=clause['quote']))
                 continue

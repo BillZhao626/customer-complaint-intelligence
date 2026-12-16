@@ -259,7 +259,7 @@ HOLD=re.compile(r'(?:^|[，,。；;])\s*(?:请|我|这次|目前|咱们)?(?:先|
 
 def constraints(spans,turn,chosen):
     return [s for n,s in spans.items() if s['turn']==turn and (
-        n in chosen or DECLINED.search(s['quote']) or HOLD.search(s['quote']) or disposition(s['quote'])
+        n in chosen or REFUSED_STEP.match(s['quote']) or DECLINED.search(s['quote']) or HOLD.search(s['quote']) or disposition(s['quote'])
         or no_speculation(s['quote']))]
 
 
@@ -477,7 +477,24 @@ CONSTRUCTION=re.compile(r'材质|成分|比例|制[作成]|用.{0,5}做的|是�
 DELIVERED=re.compile(r'(?:寄|送|发)[来到错]|收[到的]|实物|标[着签]|包裹|\b(?:deliver\w*|arriv\w*|receiv\w*|handed|driver|courier|label\w*|sticker)\b',re.I)
 
 
+# A prohibition on a requested step is not a report of staff conduct.
+REFUSED_STEP=re.compile(r"^\s*(?:(?:麻烦|请)?(?:别|不要|不用)(?:再)?(?:让|要求|叫)我|"
+                        r"(?:please )?(?:do not|don['’]t) (?:ask|tell|make|require) me\b)[^，,;；。!！?？]{1,64}[.!！。 ]*$",re.I)
+PHOTO_SUBJECT=re.compile(r'拍(?:摄)?(?:哪些|哪[一几]|什么|哪里|哪儿|啥)|(?:哪些|哪[一几]|什么|哪里|哪儿|啥).{0,6}(?:拍照|照片)|'
+                         r'\b(?:what|which).{0,36}\b(?:photo(?:s|graph)?|picture(?:s)?)\b',re.I)
+
+
+def evidence_question(d,clause):
+    return (d.role=='question' and d.subject=='after_sales' and PHOTO_SUBJECT.search(clause)
+            and not CONSTRUCTION.search(clause) and not re.search(
+                r'上传|发[到给]|收到|看[见到]|(?:谁|哪家)拍|\b(?:upload|send|sent|received?|did you|already)\b',clause,re.I))
+
+
 def proof_context(d,clause,texts):
+    # A photo question and a deadline can share one sentence.
+    words=d.words if d.words and clause.count(d.words)==1 else clause
+    if evidence_question(d,words):
+        return 'requested'
     if d.read=='evidence' and OFFERS_MATERIAL.search(clause) and not QUERY_EVIDENCE.search(clause):
         return 'offered'
     if d.read in ('material','spec','procedure','none') and REQUIREMENTS.search(clause) and not CONSTRUCTION.search(clause):
@@ -572,11 +589,24 @@ def store_change(span,old,words=''):
                 r'\s+(?:(?:is|was|were|did)\s+)?(?:fine|innocent|helpful|not involved|nothing wrong|a mistake|the wrong (?:name|location|store))\b',tail,re.I):
             cleared.add(site)
     local=predicate(span,words)
+    if not local and len(sites)==2:
+        # An extracted span can cover both predicates. Use an asserted incident
+        # location, never the first or last place mentioned.
+        active=[m for _,m in sites if ACTIVE_LOCATION.search(text[:m.start()])]
+        if len(active)==1:
+            local=predicate(span,active[0][0])
     if (local and len(sites)==2 and not DISTINCT.search(text) and not re.search(
             r'如果|可能|听说|据说|[？?“”"]|\b(?:if|might|maybe|said)\b',text,re.I)
             and not re.search(r'不是|并非|不在|没去|\b(?:not|never)\b',local['quote'],re.I)):
         # A denial belongs to the old site, not to the new predicate.
         for site,m in sites:
+            # A corrected report can contrast the time of the incident with
+            # an earlier visit. A receipt alone cannot relocate an incident.
+            tail=text[m.end():]
+            if (re.search(LOCATION_TERMS[site],old,re.I)
+                    and OTHER_VISIT.fullmatch(tail)
+                    and any(ACTIVE_LOCATION.search(text[:n.start()]) for other,n in sites if other!=site)):
+                cleared.add(site)
             if (CLEARED.match(text[m.end():]) and not re.search(LOCATION_TERMS[site],local['quote'],re.I)
                     and re.search(r'的是|发生在|才是|实际是|其实是|\b(?:it was|happened at)\b',local['quote'],re.I)):
                 cleared.add(site)
@@ -651,14 +681,45 @@ def atomic_items(items,spans):
 
 
 
+# get_product exposes a listing. A customer mention or an included accessory
+# never grants access to the print on that accessory.
+MEDIA={
+    'label': r'标签|洗标|洗唛|吊牌|\b(?:labels?|tags?|stickers?)\b',
+    'manual': r'手册|说明书|\b(?:manuals?|instructions?|leaflets?|guides?)\b',
+}
+
+
+def source_limit(fields, conversation):
+    """Keep the document boundary even when extraction selected only the predicate."""
+    if not any(f.get('tool')=='get_product' and f.get('field')=='description' for f in fields):
+        return
+    unavailable=[k for k,name in MEDIA.items() if re.search(name,conversation,re.I)]
+    if unavailable:
+        return dict(source='product description', unread_documents=unavailable)
+
+
+_SOURCE='(?:'+'|'.join(MEDIA.values())+')'
+_CLAIM=re.compile(
+    r'\b(?:according to|as (?:stated|printed|shown|specified) (?:in|on)) (?:the |our )?(?:\w+ ){0,2}'+_SOURCE+
+    r'|(?:根据|按照|依据)(?:商品|产品|衣物|洗护|随附|包装|成分)*'+_SOURCE+
+    r'|'+_SOURCE+
+    r"(?:(?:上|里|中|并|也|明确|有|没|未|没有|都|并没有|均|并未|不)*(?:列出|列明|写着|写明|提到|记载|提及|注明|标注|说明了|建议|要求|显示)|"
+    r"(?: for [^,;:!?.\n]{1,36}?)? (?:does(?:n['’]t| not)? |do(?:n['’]t| not)? |specifically |clearly )?"
+    r"(?:says?|states?|lists?|mentions?|describes?|confirms?|recommends?|specif(?:ies|y)|shows?|indicates?)\b)", re.I)
+_QUESTION=re.compile(r"(?:\b(?:what|whether|if|how) (?:the |your |its )?(?:\w+ ){0,2}|"
+                     r"(?:核实|确认|核对|看看|查看|不清楚|不确定)(?:一下)?(?:商品|产品|洗护|随附|成分)*)$",re.I)
+
+
 def unread_document(result,facts):
-    """The catalogue saying a document is included does not expose the document's contents."""
-    if any(f.get('record_kind')=='manual_text' for f in facts):
-        return False
-    if any(f.get('tool')=='get_product' for f in facts):
+    """No current reader returns physical document text. Never borrow a grant from another line."""
+    listing=[f.get('text','') for f in facts if f.get('tool')=='get_product']
+    if listing:
         result=re.sub(r'(?:商品|产品|目录|面料|材质|规格)说明(?:里|中)', '已读商品描述中',result)
-    return re.search(r'(?:手册|说明书|说明里|说明中)(?:上|里|中|并|也|明确|有|没|未|没有|都|并没有|均|并未|不)*(?:列出|列明|写着|写明|提到|记载|提及|注明|标注|说明了)|'
-                     r"\b(?:the |these |those )?(?:manual|instructions?|leaflet) (?:does(?:n['’]t| not)? |do(?:n['’]t| not)? |specifically |clearly )?(?:says?|states?|lists?|mentions?|describes?|confirms?)\b",result,re.I)
+    # A bare 说明 may refer to the visible listing. Treat it as a document
+    # when there is a separate instruction sheet, or no description was read.
+    if not listing or re.search(r'说明书|手册|随箱|随附|附带',result+''.join(listing)):
+        result=re.sub(r'说明(?=里|中)', '说明书',result)
+    return any(not _QUESTION.search(result[:m.start()]) for m in _CLAIM.finditer(result))
 
 
 
@@ -668,6 +729,10 @@ SEEK_RESOURCE=re.compile(r"\b(?:please|need|want|would like|tell|send|replace|li
 
 # A competing location is a correction only when the original location is
 # explicitly cleared in the same update. Different visits can both go wrong.
+OTHER_VISIT=re.compile(r'\s*(?:是|我|我们)*(?:上(?:次|回|周|个月|星期)|以前|之前|去年|前天)(?:我|我们|才|曾经)*(?:去|到|逛)(?:过|的|了)*[。！ ]*|'
+                       r'\s+was (?:on |from )?(?:my |our )?(?:previous visit|last (?:time|week|month|year))[.! ]*',re.I)
+ACTIVE_LOCATION=re.compile(r'(?:那天|当时|这次|那次|出事|发生)(?:实际|其实|才)?(?:是|在|是在)\s*$|'
+                           r'\b(?:that day|it happened|the incident was|that was) (?:was )?(?:at |in )?$',re.I)
 CLEARED=re.compile(r'^\s*(?:was|is|were|are)(?: (?:yesterday|last (?:week|time|month)|earlier|before)(?: and (?:it|they|that) (?:was|were))?)? '
                    r'(?:perfectly |absolutely |completely )?(?:fine|not involved|not at fault|without problems?)\b|'
                    r'^\s*(?:那边|那里|之前|当时|那次|这边|其实|服务|并)*(?:没(?:有)?(?:出)?问题|没事|无关|没有责任|没出错|没(?:有)?(?:发生|遇到|出)?过?(?:这|那|此|这种|这样的|类似)(?:回|件|种|档子)?事)',re.I)

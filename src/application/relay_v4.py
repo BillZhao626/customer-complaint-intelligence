@@ -89,26 +89,53 @@ def need_words(link,report):
                 and m!=report.get('non_upload')),link['mentions'][0]['quote'])
 
 
+_CONTROLS={('exchange_entry','confirm'):'exchange_confirmation_available',
+           ('exchange_entry','evidence'):'evidence_before_exchange',
+           ('exchange_entry','direct'):'exchange_confirmation_unavailable',
+           ('staff_handoff','human'):'staff_handoff_available'}
+
+
+def reconcile_controls(plan,decision):
+    """Do not carry a superseded transaction's instructions into a read-only answer."""
+    actions=plan._delta['actions']
+    active=decision.get('service_plan') or {}
+    old=active.get('active_action_copy',[])
+    reset=('exchange_entry' not in actions and (decision.get('intent') or {}).get('service_kind')=='exchange')
+    if not actions and decision['route'] in ('evidence','confirm'):
+        reset |= (not any(i.kind=='complaint' and i.state=='current' for i in plan._records)
+                  or any(i.kind=='inquiry' and i.turn==plan._delta['turn'] for i in plan._records))
+    path='direct' if reset else decision['route']
+    allowed={_CONTROLS.get((action,path)) for action in actions}
+    planned=[key for key in old if key not in _CONTROLS.values() or key in allowed]
+    # A review control is rendered once, from this turn's accepted target.
+    planned=[key for key in planned if key!='evidence_before_exchange']
+    if reset or planned!=old:
+        decision=dict(decision)
+        if reset:
+            decision.update(route=path,intent=None)
+            decision.pop('evidence_control',None)
+            decision.pop('instruction',None)
+        if active:
+            decision.update(service_plan=dict(active,path=path,action_scope=decision.get('intent'),
+                                             active_action_copy=planned))
+    return decision,planned
+
+
 def resolve(plan,order,facts,decision,channel,store):
     delta=plan._delta
     actions=delta['actions']
-    # Keep transaction offers, explicit service records and action limits. Replace unscoped catalog reads.
-    planned=(decision.get('service_plan') or {}).get('active_action_copy',[])
-    if 'exchange_entry' not in actions and (decision.get('intent') or {}).get('service_kind')=='exchange':
-        decision=dict(decision,route='direct',intent=None)
-    if not actions and decision['route'] in ('evidence','confirm') and (
-            not any(i.kind=='complaint' and i.state=='current' for i in plan._records)
-            or any(i.kind=='inquiry' and i.turn==delta['turn'] for i in plan._records)):
-        decision=dict(decision,route='direct',intent=None)
+    decision,planned=reconcile_controls(plan,decision)
     original=list(facts)
     facts=[f for f in facts if f['value'] in planned or f.get('record_kind') or
            f.get('key') in ('refund','delivery','return_tracking','postage') or
            ('exchange_entry' in actions and f.get('tool') in ('check_size_exchange_policy','check_exchange_inventory'))]
     if 'exchange_entry' in actions and decision['route']=='evidence':
         target=next((n.variants[0] for n in plan.needs if n.focus=='exchange_entry' and n.variants),'')
+        zh_goal='换成 '+target if target else '换货'
+        en_goal='for '+target if target else 'of your exchange'
         facts.append(service.with_scope(order,'policy','evidence_before_exchange',
-            f'如需继续核查换成 {target}，可在下方上传照片或选择无法提供。当前尚未提交或预留。',
-            f'To continue the review for {target}, choose Upload photo or No photo available below. Nothing has been submitted or reserved.',
+            f'如需继续核查{zh_goal}，可在下方上传照片或选择无法提供。当前尚未提交或预留。',
+            f'To continue the review {en_goal}, choose Upload photo or No photo available below. Nothing has been submitted or reserved.',
             tool='review_controls'))
         decision=dict(decision,service_plan={**(decision.get('service_plan') or {}),
             'active_action_copy':[*planned,'evidence_before_exchange']})
@@ -257,6 +284,9 @@ def resolve(plan,order,facts,decision,channel,store):
             evidence_hashes=[digest(facts[j]) for j in indices],answer='PENDING')]
         if link['task_id'] in requests:
             query=' '.join([coverage[-1]['question'],*coverage[-1].get('qualifiers',())])
+            access=ground.source_limit(fields,'\n'.join(delta['texts']))
+            if access:
+                coverage[-1]['source_access']=link['history'][-1]['source_access']=item['source_access']=access
             detail=contract.requested_detail(item,query)
             if detail:
                 coverage[-1]['detail']=link['history'][-1]['detail']=item['detail']=detail
@@ -641,6 +671,19 @@ def finish(trace,turns):
                 continue
             records.append(dict(index=idx,sha=expected,**{k:fact[k] for k in
                 ('order_id','line_id','text','text_en','tool','as_of','source','sku','variant','ordered_variant') if k in fact}))
+        if not spans and trace.get('output_issue') and len(records)==1:
+            # Record a checked, literal field in the actual fallback. Never use a generic
+            # catalogue excerpt as proof that a particular attribute was answered.
+            record,=records
+            fact=trace['service_facts'][record['index']]
+            if (task.get('kind')=='inquiry' and task.get('field')=='evidence' and task.get('state')=='FOUND'
+                    and task.get('facts')==[record['index']] and fact.get('tool')=='get_policy'
+                    and fact.get('field')=='evidence_hint' and fact.get('lookup_state')=='FOUND'
+                    and task.get('hint') and task['hint'] in fact.get('text','')
+                    and reply.strip()==fact['text']):
+                start=reply.index(fact['text'])
+                spans.append(dict(start=start,end=start+len(fact['text']),text=fact['text']))
+                step['answer_source']='verified_fallback'
         step.update(records=records,target=link.get('target'),answer='ANSWER_LINKED' if spans else 'UNVERIFIED',spans=spans,
             reply_sha=digest(reply),version=state['turn'],draft=bool('bound_order' in trace and 'operation' not in trace))
     trace['profile']=PROFILE
@@ -651,7 +694,8 @@ def planned_reply(trace,turns,locale,channel,order,full_guard=None):
     route,facts=trace['decision'],trace['service_facts']
     option=contract.single_option(route,facts,locale,order)
     quantity=contract.quantity_reply(route,facts,locale,order)
-    raw=option or quantity or contract.planned_reply(route,facts,locale,order)
+    raw=(option or quantity or contract.review_with_limit(route,facts,locale,order)
+         or contract.planned_reply(route,facts,locale,order))
     if not raw:
         return
     verdict=guard(raw,turns,facts,route,channel,locale,order,full_guard)
@@ -726,11 +770,7 @@ class UnifiedChat(BoundChat):
         if state.get('tasks') or len(state.get('actions',[]))!=1:
             return False
         explicit=state['actions'][0]
-        allowed={('exchange_entry','confirm'):'exchange_confirmation_available',
-                 ('exchange_entry','evidence'):'evidence_before_exchange',
-                 ('exchange_entry','direct'):'exchange_confirmation_unavailable',
-                 ('staff_handoff','human'):'staff_handoff_available'}
-        key=allowed.get((explicit,decision.get('route')))
+        key=_CONTROLS.get((explicit,decision.get('route')))
         planned=(decision.get('service_plan') or {}).get('active_action_copy',[])
         return bool(key and planned==[key] and sum(f.get('value')==key for f in facts)==1)
 

@@ -4,9 +4,11 @@ import re
 
 ELIGIBILITY=re.compile(r"\b(?:too late|in time|still (?:an? )?(?:option|possible|allowed|eligible|available|within|ask|request|qualify)|is (?:it|this|that) possible|do i qualify|can i still|would i be able|am i able|am i eligible|last day|how soon|have i missed|within|how much longer)\b|"
     r'(?:赶得上|赶不上|来得及|来不及|可不可以|能不能|过期|超期|晚了|迟了|晚不晚|还有机会|还有资格|可否|是否可|还可以|还能|可不可以).{0,10}(?:换|退|申请|吗|么|呢|？|了)',re.I)
-PANEL=re.compile(r'确认卡|核查入口|确认入口|操作入口|显示.{0,10}确认|按钮|选项|\b(?:confirmation|button|control|form|show me|bring up)\b',re.I)
+PANEL=re.compile(r'确认卡|(?:申请|核查|确认|操作)入口|显示.{0,10}确认|按钮|选项|\b(?:confirmation|button|control|form|show me (?:where|how)|bring up)\b',re.I)
 DIRECT=re.compile(r'(?:替我|帮我|给我|请|我要|我想要|现在就|同意)(?:申请|提交|换成|换到|办理|登记|发起)|'
-                   r"\b(?:i (?:want|need|agree|confirm)|please (?:go ahead|start|arrange|open|request|swap|exchange)|can you (?:start|submit|open))\b",re.I)
+                   r"\b(?:i (?:want|need|agree|confirm) (?:to (?:start|submit|open|request|swap|exchange)|an exchange)|please (?:go ahead|start|arrange|open|request|swap|exchange)|can you (?:start|submit|open))\b",re.I)
+DENIED=re.compile(r"(?:不必|不要|别|不用|无需)(?:再|给我|帮我|替我|打开|显示|提供|看|展示)*$|"
+                  r"\b(?:do not|don['’]t|no need to|not)\s+(?:(?:want|need|open|show|offer|me|the|a|any|an|exchange|to)\s+)*$",re.I)
 EXCHANGE_TERMS=re.compile(r'同价换|换(?:码|货|成|到|为|大|小)|\b(?:exchange|swap|switch)\b',re.I)
 
 
@@ -18,36 +20,42 @@ def terms_question(text):
         text,re.I)
 
 
-CONDITIONAL=re.compile(
-    r"\b(?:what if|how about|what about|if (?:i|we) (?:wanted|were|decide|chose|opt|ask|go|swap|exchange))\b|如果|要是|假如|那.{0,6}换.{0,4}呢",re.I)
 METHOD=re.compile(r"\b(?:where|how|which (?:step|link))\b|在哪|从哪|哪[个里儿]|怎么|怎样|如何",re.I)
 STEP=re.compile(r"\b(?:start|begin|confirm|click|tap|apply|open|submit|proceed)\b|开始|办理|确认|点|操作|申请|提交",re.I)
 
 
 def bind_controls(raw,spans,text):
-    """Select once. An offered control does not absorb an independent question about terms."""
+    """A control needs its own affirmative user request. Other clauses remain reads."""
     from src.application.relay_v4_bindings import stated_sizes
     result=set(raw.controls)
+    witnesses=set()
     if 'exchange_entry' not in result:
-        return result,set()
-    questions=[d for d in raw.items if d.role=='question' and d.read in ('exchange','procedure','none')]
-    clauses={d.clause:spans[d.clause]['quote'] for d in raw.items
-             if d.role in ('question','preference') and d.read in ('exchange','procedure','none')}
-    policy={k for k,q in clauses.items() if terms_question(q)}
-    if PANEL.search(text) or DIRECT.search(text):
-        return result,policy
-    # Require the method of acting on the named option in the customer's own
-    # words. A model's descriptive topic (even an invalid one) has no authority.
-    for d in questions:
-        clause=clauses[d.clause]
-        if (d.clause not in policy and d.subject=='after_sales' and raw.target
-                and d.target==raw.target and stated_sizes(clause)=={raw.target.upper()}
-                and d.words and clause.count(d.words)==1 and METHOD.search(clause) and STEP.search(clause)
-                and (METHOD.search(d.words) or STEP.search(d.words))):
-            return result,policy
-    if any(d.clause in policy or CONDITIONAL.search(clauses[d.clause]) for d in questions):
+        return result,witnesses
+    current=max(s['turn'] for s in spans.values())
+    for key,span in spans.items():
+        if span['turn']!=current:
+            continue
+        q=span['quote']
+        asked=PANEL.search(q) or DIRECT.search(q)
+        if asked and not DENIED.search(q[:asked.start()]):
+            witnesses.add(key)
+            continue
+        if terms_question(q) or not raw.target or not (METHOD.search(q) and STEP.search(q)):
+            continue
+        for d in raw.items:
+            if (d.clause==key and d.role=='question' and d.subject=='after_sales'
+                    and d.target==raw.target and stated_sizes(q)=={raw.target.upper()}
+                    and d.words and q.count(d.words)==1 and (METHOD.search(d.words) or STEP.search(d.words))):
+                witnesses.add(key)
+    if not witnesses:
         result.remove('exchange_entry')
-    return result,policy
+    # A declarative continuation about viewing the same option does not
+    # create another policy request. Explicit questions remain independent.
+    follow={d.clause for d in raw.items if d.clause-1 in witnesses and raw.target
+            and d.target==raw.target and d.read=='exchange' and d.subject=='after_sales'
+            and d.role=='question' and not re.search(r'[?？]',spans[d.clause]['quote'])
+            and re.search(r'\b(?:see|view|show) (?:it|this|that)\b|看看?(?:它|这个|那个)',spans[d.clause]['quote'],re.I)}
+    return result,{k for k in witnesses|follow if not terms_question(spans[k]['quote'])}
 
 
 def controls(raw,spans,text):
@@ -91,24 +99,29 @@ def wrapping_context(d,clause,items,spans,rows):
 
 AT_HAND=re.compile(r"\s*(?:the |my |our )?(?:instruction (?:sheet|booklet)|manual|instructions?|leaflet) (?:isn['’]t|aren['’]t|is not|are not) (?:here|at hand|with (?:me|us)|handy)(?: right now)?[. ]*|"
                    r"\s*(?:我|我们)?(?:现在|手边|手头)?(?:说明书|手册|说明单)(?:现在|暂时)?不在(?:手边|跟前|身旁|身边)[。 ]*",re.I)
-AFTER_USE=re.compile(r"\b(?:got|gets?|became) (?:a (?:bit|little) )?(?:muddy|dirty|dusty|wet)\b|(?:用|穿|踩|弄|溅|沾)(?:了|得|上了|到|上)?(?:些|点|一些|了)?(?:泥|脏|灰|水)",re.I)
+AFTER_USE=re.compile(r"\b(?:mud|dust|sand|dirt|rain)\s+(?:all )?(?:on|over|across)\b|\b(?:got|gets?|became) (?:a (?:bit|little) )?(?:muddy|dirty|dusty|wet)\b|(?:用|穿|踩|弄|溅|沾)(?:了|得|上了|到|上)?(?:些|点|一些|了)?(?:泥|脏|灰|水)",re.I)
 DEFECT=re.compile(r'到货|送来|发来|拆开|一打开|一到|收到|刚到|签收|一直|开箱|洗不|总是|褪色|破损|'
                   r'\b(?:delivery|shipped|arrived|received|came|unwrapped|opened|always|every|keeps?|won.t|stain\w*|damage\w*)\b',re.I)
 
 
-def care_context(d,clause,items,spans):
+def care_owner(d,clause,items,spans):
+    """Keep ordinary use with a single care question. Require separate evidence for a defect."""
     if (d.role not in ('complaint','observation') or d.change!='none' or not d.sku or
             d.subject!='product' or d.prior or d.tone!='neutral' or d.feeling):
-        return False
-    if not any(q.role=='question' and q.read=='care' and q.sku==d.sku and
-               spans[q.clause]['turn']==clause['turn'] for q in items):
-        return False
+        return
+    candidates=[q for q in items if q.role=='question' and q.read=='care' and q.sku==d.sku
+                and spans[q.clause]['turn']==clause['turn']]
+    if len(candidates)!=1 or any(DEFECT.search(s['quote']) for s in spans.values() if s['turn']==clause['turn']):
+        return
+    target,=candidates
     text=clause['quote']
-    if any(DEFECT.search(s['quote']) for s in spans.values() if s['turn']==clause['turn']):
-        return False
     if AT_HAND.fullmatch(text):
-        return True
-    return d.role=='observation' and d.read=='none' and AFTER_USE.search(text)
+        return target
+    if d.role!='observation' or d.read!='none':
+        return
+    from src.application.relay_v4_grounding import PHYSICAL, FEELING
+    if not (PHYSICAL.search(text) or FEELING.search(text)) and AFTER_USE.search(text):
+        return target
 
 
 # A claim about retrieving a store record requires a corresponding capability.
@@ -524,13 +537,19 @@ VARIANT_INTENT=re.compile(
 
 def variant_owner(d,items,spans):
     """A relative description can qualify a nearby explicit variant, never replace the named target."""
-    if (not d.sku or d.role not in ('context','question','preference') or d.prior or d.change!='none'
+    if (not d.sku or d.role not in ('context','question','preference','personal_fit') or d.prior or d.change!='none'
             or d.subject!='product' or d.tone!='neutral'):
         return None
     text=spans[d.clause]['quote']
     # A quoted relative option can be a target qualifier. Retain its parent as context.
     # Do not collapse a question about which size to choose or a distinct measurement.
     preference=VARIANT_INTENT.fullmatch(text)
+    if d.role=='personal_fit':
+        if (not d.words or text.count(d.words)!=1 or d.feeling or d.read!='none' or
+                not re.search(r'(?:更好|更合适|就好|会好些)$|\b(?:would be (?:better|nice)|would prefer)\b',d.words,re.I)
+                or re.search(r'太|不合|勒|紧|挤|短了|\b(?:too|tight|loose|hurts?|short)\b',text,re.I)):
+            return
+        preference=True
     if not preference:
         if not (d.read=='spec' and d.target and d.words and text.count(d.words)==1) or re.search(r'[?？]',text):
             return None
@@ -547,7 +566,8 @@ def variant_owner(d,items,spans):
         elif not RELATIVE_SIZE.fullmatch(d.words):
             return None
     linked=[q for q in items if q.role=='question' and q.subject=='product' and q.sku==d.sku
-            and q.read in ('stock','price') and q.target and re.fullmatch('[A-Za-z0-9-]{1,12}',q.target)
+            and (q.read in ('stock','price') or d.role=='personal_fit' and q.read=='dimensions')
+            and q.target and re.fullmatch('[A-Za-z0-9-]{1,12}',q.target)
             and (preference or d.target==q.target)
             and abs(q.clause-d.clause)==1 and spans[q.clause]['turn']==spans[d.clause]['turn']
             and re.search(r'(?<![A-Za-z0-9])'+re.escape(q.target)+r'(?![A-Za-z0-9])',spans[q.clause]['quote'],re.I)]

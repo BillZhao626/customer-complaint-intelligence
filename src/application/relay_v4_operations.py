@@ -33,6 +33,10 @@ def operation(text):
 def contextual_read(d,clause):
     if d.role!='question' or d.read not in ('procedure','exchange','return','none'):
         return d.read
+    # A narrow verbatim span may start *inside* a coordinated predicate.
+    # Keep the independently requested axis if the full clause supports both.
+    if d.read in ACTIONS and shared_actions(clause):
+        return d.read
     words=d.words if d.words and d.words in clause else ''
     kind=operation(words) or operation(clause)
     if kind:

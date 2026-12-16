@@ -409,6 +409,47 @@ def quantity_reply(route,facts,locale,order):
     return f"[{proof['id']}] "+msg
 
 
+def review_with_limit(route, facts, locale, order):
+    """If the only open question is about photos, respect declined reenactment without repeating it."""
+    from src.application.relay_v4_grounding import REFUSED_STEP, PHOTO_SUBJECT
+    from src.application.relay_events import VIDEO, RESTART
+    from src.application.relay_v4_terms import MATERIAL
+    state=route.get('v4') or {}
+    if (not order or order.get('entry')=='closed' or route.get('bound_order')!=order['id']
+            or route.get('route')!='direct' or route.get('intent') or state.get('actions')
+            or (route.get('service_plan') or {}).get('active_action_copy')
+            or len(state.get('tasks',[]))!=1 or len(state.get('limits',[]))!=1
+            or not state.get('texts') or state.get('turn')!=len(state['texts']) or len(facts)!=1
+            or len(route.get('question_reads',[]))!=1):
+        return
+    task,=state['tasks']
+    r,=route['question_reads']
+    bound,=state['limits']
+    quote=bound.get('quote','')
+    text=state['texts'][-1]
+    if (bound.get('turn')!=state['turn'] or text[bound['start']:bound['end']]!=quote
+            or not REFUSED_STEP.fullmatch(quote) or not (VIDEO.search(quote) or RESTART.search(quote))
+            or task.get('field')!='evidence' or task.get('kind')!='inquiry'
+            or task.get('customer_material') or task.get('change')!='none' or task.get('qualifiers')
+            or task.get('task')!=r.get('concern_id') or r.get('property')!='evidence'
+            or not (task.get('facts')==r.get('facts')==[0] and r.get('state')==task.get('state')=='FOUND')
+            or not PHOTO_SUBJECT.search(r.get('question',''))):
+        return
+    f,=facts
+    lid=r.get('line')
+    line=next((l for l in order['line_items'] if l['line_id']==lid and l['sku']==r.get('sku')),None)
+    policy=(order.get('line_services',{}).get(lid) or {}).get('policy') or {}
+    hint=policy.get('evidence_hint')
+    if (not line or not hint or hint not in MATERIAL or hint!=task.get('hint')
+            or f.get('tool')!='get_policy' or f.get('order_id')!=order['id'] or f.get('line_id')!=lid
+            or f.get('field')!='evidence_hint' or f.get('lookup_state')!='FOUND'
+            or not policy.get('id') or f.get('policy_id')!=policy['id']):
+        return
+    answer=(f'请勿为了取证重现故障。核查{line["name"]}时可参考{hint}，材料是否足够仍需客服核实。'
+            if locale=='zh' else f'Do not recreate the fault for a recording. For the review, the guidance suggests {MATERIAL[hint]}. Staff still need to assess whether that is sufficient.')
+    return f"[{task['id']}] {answer}"
+
+
 def planned_reply(route, facts, locale, order):
     state = route.get('v4') or {}
     proposal = state.get('verified_answer')

@@ -261,6 +261,28 @@ def listed_components(line):
     return bool(PART_OF_SET.search(catalog))
 
 
+def introduced_incident(d,clause,items,spans):
+    """One addressee, one complaint request and the account explaining that request."""
+    if (d.role!='observation' or d.subject not in ('support','shipping','store') or d.prior
+            or d.change!='none' or d.tone!='neutral' or d.feeling):
+        return
+    leads=[p for p in items if p.role=='complaint' and p.subject==d.subject and not p.prior
+           and p.change=='none' and p.clause+1==d.clause and spans[p.clause]['turn']==clause['turn']
+           and (not p.sku or p.sku==d.sku)]
+    if len(leads)!=1:
+        return
+    lead,=leads
+    text=spans[lead.clause]['quote']
+    # The extractor must have located the complaint's affect on this specific
+    # observation. Do not collapse neighboring incidents on temporal proximity.
+    if not (lead.feeling and lead.feeling in clause['quote'] and lead.feeling not in text
+            and re.search(r'\bcomplain(?:t|ing)?\b|投诉',text,re.I)):
+        return
+    if re.search(r'[,，;；]|还|同时|因为|\b(?:and|because|who|after|also)\b',text,re.I):
+        return
+    return lead
+
+
 def store_intro(d,clause,items,spans,text):
     """A location given as the topic of a complaint can qualify the immediately following event."""
     if d.role!='complaint' or d.subject!='store' or d.prior or d.change!='none':

@@ -32,6 +32,14 @@ The staff summary uses verifiable words from the conversation and the subject. A
 
 Run the additional offline controls with `python -B -m unittest tests.test_relay_v4_scoped_facts tests.test_relay_v4_staff`. These use small constructed examples. This source update does not include the evaluation corpus, private model conversations, service data or a release decision.
 
+## Source and action boundaries
+
+An action control needs supporting text in the current request. A separate question about evidence can still be answered. Dropping an action also removes the associated instructions. The check for a pair of policy periods uses the shared question even when an individual excerpt mentions only one operation.
+
+The new source information in a research trace distinguishes the product listing from unread physical labels and instruction sheets. The response check rejects unsupported attributions it can identify. This check is language dependent and can miss indirect claims. The optional document and event fields require no change to the SQLite schema. The material hint fallback links only the exact verified field visible in the response. This provides a trace of delivery without implying acceptance or resolution.
+
+Run the constructed offline examples with `python -B -m unittest tests.test_relay_v4_sources tests.test_relay_v4_request_scope tests.test_relay_v4_review_proof`. These research changes do not alter the default service, approval requirements or release status.
+
 ## Compatibility
 
 Do not connect this branch to a production mailbox, payment service or fulfillment system. Use a fresh local store. To leave this experiment, stop its process and use the stable checkout with its own untouched data. Do not import experimental case history into the stable store. The release version and migration policy remain subject to a separate review.
