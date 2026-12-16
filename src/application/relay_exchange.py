@@ -17,6 +17,13 @@ REQUEST = re.compile(r"(?:帮我|给我|同意|请|先)?登记.{0,6}(?:换货|�
 FINALIZE = "reserve_exchange"
 
 
+def garment_measurement(order, line, variant, data):
+    size = data["chest_cm"]
+    return service.with_scope(order, "product", "garment_size",
+        f"同款 {variant} 成衣胸围为 {size} 厘米。", f"The same item in {variant} has a garment chest measurement of {size} cm.",
+        line=line, variant=variant, sku=data["target_sku"], record_ids=[data["target_sku"]], tool="get_garment_measurements")
+
+
 def facts_for(order, line, variant, data):
     window = data["window_days"]
     checked = {"within": ("仍在常规换货申请期内。", "is within the ordinary exchange window."),
@@ -30,7 +37,7 @@ def facts_for(order, line, variant, data):
     if data["same_price"]:
         zh += "所查同款尺码的商品差价为 ¥0.00。"
         en += " The matching size has a ¥0.00 item price difference."
-    elif data["target_sku"]:
+    elif data["target_sku"] and data["same_price"] is not None:
         zh += "目标尺码与原订单单价不同，不能按同价规则预留。"
         en += " The target size differs in price and cannot use the even-exchange rule."
     if data["existing_after_sales"]:
@@ -44,10 +51,7 @@ def facts_for(order, line, variant, data):
         effective_on=data["effective_on"], same_item_price=data["same_price"]), limits=dict(final_condition="NOT_QUERIED"))
     facts = [policy]
     if data["chest_cm"] is not None:
-        size = data["chest_cm"]
-        facts.append(service.with_scope(order, "product", "garment_size",
-            f"同款 {variant} 成衣胸围为 {size} 厘米。", f"The same item in {variant} has a garment chest measurement of {size} cm.",
-            line=line, variant=variant, sku=data["target_sku"], record_ids=[data["target_sku"]], tool="get_garment_measurements"))
+        facts.append(garment_measurement(order, line, variant, data))
     stock = data["stock"]
     if stock is None:
         stock_zh, stock_en = f"目前无法确认同款 {variant} 的可用库存。", f"Available stock in {variant} is unconfirmed."

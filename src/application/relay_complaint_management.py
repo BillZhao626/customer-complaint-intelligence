@@ -112,7 +112,7 @@ def scoped_issue(case, order, issue):
     item = bound_item(order, issue)
     branch = branch_for(issue)
     state, outcome_evidence = outcome_for(case, issue)
-    topic = issue_topic(issue)
+    topic = issue["topic"] if issue.get("event") else issue_topic(issue)
     group_topic = witnessed_topic(issue)
     row = dict(**{k: v for k, v in issue.items() if k != "topic"},
         id=digest([case["id"], issue.get("turn"), issue.get("start"), issue["source"], issue["name"]])[:20],
@@ -133,6 +133,69 @@ def scoped_issue(case, order, issue):
     return row
 
 
+def event_projection(case, order, row):
+    """Validate persisted anchors again. Keep identity local to the parent and order."""
+    link = row["event"]
+    change = link["change_span"]
+    spans = link["mentions"]
+    for span in spans + ([change] if change else []):
+        t, start, end = span["turn"], span["start"], span["end"]
+        if not (0 < t <= len(case["texts"]) and 0 <= start < end <= len(case["texts"][t-1])
+                and case["texts"][t-1][start:end] == span["quote"]):
+            raise ValueError("Unlinked event evidence")
+    lines = (order or {}).get("line_items", [])
+    item = lines[0] if len(lines) == 1 and row["source"] == SOURCES["product"] and not row["line_id"] else None
+    if item:
+        row.update(line_id=item["line_id"], sku=item["sku"], product_id=item["product_id"],
+                   product=item["name"], variant=item["variant"])
+    # A scoped incident and its customer evidence can support a semantic symptom even if
+    # a language-specific surface regex misses it. No grouping of broad 'other' reports.
+    topic = row["topic"]
+    incident = link["observation"] == "incident"
+    row["group_topic"] = topic if incident and topic in TOPICS else None
+    row["issue_status"] = ("replied_unresolved" if case["status"] in {"replied", "simulated_sent"}
+                           or case.get("receipt") else "open") if row["kind"] == "complaint" else "non_complaint"
+    if change:
+        row["issue_status"] = link["change"]
+    row["outcome_evidence"] = change
+    row["previous_mentions"] = [s for s in spans[1:] if s["turn"] > row["turn"] and s != change]
+    row["reported_category"] = reported_category(row)
+    row["quality_signal"] = (incident and row["source"] == SOURCES["product"] and
+                             link["change"] not in {"corrected", "withdrawn", "historical"})
+    row["id"] = digest([case["id"], case["order_id"], row["turn"], row["start"],
+                        row["source"], row["line_id"], topic, link["observation"], row["name"]])[:24]
+    if link.get('version') == 'relay-v4':
+        if title:=link.get('subject_span'):
+            from src.application.relay_v4_context import verify_header
+            verify_header(title,case)
+        if link['order'] != case['order_id']:
+            raise ValueError('Wrong conversation order')
+        item = next((i for i in lines if i['line_id']==link['line_id'] and i['sku']==link['sku']),None)
+        if link['line_id'] is not None and not item:
+            raise ValueError('Invalid item version')
+        row.update(id=digest([case['id'],case['order_id'],link['task_id']])[:24],
+                   product_id=item['product_id'] if item else None, product=item['name'] if item else None,
+                   line_id=link['line_id'],sku=link['sku'],variant=item['variant'] if item else None)
+        if item and incident and topic=='condition' and row['source']==SOURCES['product']:
+            from src.application.relay_v4_bindings import surface_evidence
+            # Use only a verified primary assertion. Do not promote a later
+            # correction, acknowledgement or reported cause to another order.
+            if spans and (witness:=surface_evidence(spans[0])):
+                row.update(group_topic=topic,group_evidence=witness)
+    if link.get("concern_id"):
+        if row["kind"]!="inquiry" or link["observation"]!="question":
+            raise ValueError("A question cannot authorize a complaint")
+        item=next((i for i in lines if i["line_id"]==link["line_id"] and i["sku"]==link["sku"]),None)
+        if link["line_id"] is not None and not item:
+            raise ValueError("Question references a different item")
+        row.update(id=digest([case["id"],case["order_id"],link["concern_id"]])[:24],
+                   product_id=item["product_id"] if item else None, product=item["name"] if item else None,
+                   line_id=link["line_id"],sku=link["sku"],variant=item["variant"] if item else None)
+        if link["change"]=="historical":
+            row["issue_status"]="historical"
+    return row
+
+
 def evidence_key(issue):
     if issue["source"] == SOURCES["product"]:
         scope = (issue["product_id"], issue["line_id"]) if issue["product_id"] and issue["line_id"] else None
@@ -143,7 +206,7 @@ def evidence_key(issue):
     return (issue["source"], scope, issue["topic"]) if scope and issue["topic"] != "other" else None
 
 
-def followups(chat):
+def followups(chat, limits=None):
     history = defaultdict(list)
     with chat.connect() as db:
         for row in db.execute("SELECT session,trace FROM chat_turns ORDER BY rowid"):
@@ -152,17 +215,34 @@ def followups(chat):
                 continue
             issues = (trace.get("analysis") or {}).get("complaint_relations", [])
             key = digest([row["session"], trace.get("object") or ""])[:24]
+            if limits is not None:
+                from src.application.relay_v4_scope import limit_record
+                if entry:=limit_record(trace):
+                    limits[key].append(entry)
             history[key].extend(issue for issue in issues if issue["kind"] in {"complaint", "negative_experience"})
     return history
 
 
 def project_complaints(chat):
-    histories = followups(chat)
+    limits = defaultdict(list) if getattr(chat, "complaint_management", None) == "relay-v4" else None
+    histories = followups(chat, limits)
     cases = []
     for case in project(chat):
+        if limits and case['channel']=='chat' and case['id'] in limits:
+            from src.application.relay_v4_scope import review_scope
+            case.update(review_scope(limits[case['id']],case['texts']))
         order = chat.orders.get(case["order_id"]) if case["order_id"] else None
         earlier = [row for issue in histories.get(case["id"], []) if (row := relation_row(case["texts"], issue))]
         issues = [scoped_issue(case, order, issue) for issue in case["issues"] if issue.get("turn")]
+        if any(i.get("event") for i in case["issues"]):
+            try:
+                if len(issues) != len(case["issues"]) or not all(i.get("event") for i in issues):
+                    raise ValueError("Incomplete event set")
+                issues = [event_projection(case, order, row) for row in issues]
+            except (ValueError, KeyError, IndexError, TypeError):
+                case.update(analysis_state="failed", analysis_issue="invalid_event_links")
+            cases.append(dict(case, issues=issues if case.get("analysis_state") == "complete" else []))
+            continue
         if case.get("analysis_state", "complete") != "complete":
             cases.append(dict(case, issues=[]))
             continue
@@ -243,4 +323,10 @@ def dashboard(cases, *, show_coverage=False):
             if case.get("analysis_state") == "complete" and not any(
                 i["kind"] == "complaint" and i["issue_status"] in OPEN for i in case["issues"])]
         summary["coverage"]["without_active_complaint"] = len(summary["without_active_complaint"])
+    signals = [dict(case_id=case["id"], id=i["id"], order_id=case["order_id"],
+                    topic=i["topic"], product_id=i["product_id"], risk=i["event"]["risk"],
+                    complaint=i["kind"] == "complaint")
+               for case in cases for i in case["issues"] if i.get("quality_signal")]
+    if signals:
+        summary["quality_signals"] = signals
     return summary

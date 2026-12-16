@@ -29,6 +29,21 @@ CREATE TABLE IF NOT EXISTS store_exchange_reservations (
 """
 
 
+def garment_record(db, order_id, line_id, purchased, variant):
+    """Read one same-product option, including the owned SKU. Never infer workflow eligibility."""
+    rows = db.execute("""SELECT target.id AS target_sku, target.variant, g.chest_cm
+        FROM store_order_items l JOIN store_skus original ON original.id=l.sku_id
+        JOIN store_skus target ON target.product_id=original.product_id AND target.variant=?
+        LEFT JOIN store_garment_measurements g ON g.sku_id=target.id
+        WHERE l.order_id=? AND l.line_id=? AND l.sku_id=?""",
+        (variant, order_id, line_id, purchased)).fetchmany(2)
+    if len(rows)>1:
+        return None, 'NEEDS_OBJECT'
+    if not rows or rows[0]['chest_cm'] is None:
+        return None, 'NOT_FOUND_IN_SCOPE'
+    return dict(rows[0]), 'FOUND'
+
+
 def quote(db, order_id, line_id, variant):
     """Read the transaction's current facts. Customer reports are not inspection evidence."""
     row = db.execute("""SELECT o.id AS order_id,o.store_id,o.status,o.delivered_at,o.entry_open,

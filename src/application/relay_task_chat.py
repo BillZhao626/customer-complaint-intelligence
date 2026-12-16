@@ -121,7 +121,8 @@ class TaskAwareRelayChat(RelayPilotChat):
                 # Only carry the customer turns needed for literal-evidence validation.
                 selected = [item["quote"] for item in task["evidence"]]
                 # Previous replies can resolve references, but must never be read as store facts.
-                previous = self.last_reply(session, scope) if len(selected) > 1 else None
+                need_previous = len(selected) > 1 or (self.complaint_management == 'relay-v4' and len(turns) > 1)
+                previous = self.last_reply(session, scope) if need_previous else None
                 if self.provider:
                     context = {"current_binding": task}
                     if len(selected) > 1:
@@ -133,7 +134,8 @@ class TaskAwareRelayChat(RelayPilotChat):
                         plan, receipt = intelligence.analyze(self.provider, identity, analysis_turns, self.phase,
                                                               order=order, task_context=context, grounded=self.grounded,
                                                               lifecycle=self.lifecycle, service_planning=self.service_planning,
-                                                              complaint_management=self.complaint_management)
+                                                              complaint_management=self.complaint_management,
+                                                              previous_analysis=scope.get("analysis"))
                         trace.update(analysis_run=receipt, analysis_id=receipt["request_id"],
                                      plan=plan.model_dump(), analysis=intelligence.projection(plan, order))
                         if self.grounded:
@@ -143,7 +145,17 @@ class TaskAwareRelayChat(RelayPilotChat):
                     except Exception as error:
                         trace["analysis_issue"] = type(error).__name__
                     task = self.infer(order, current, prior, len(turns), plan)
+                    if hasattr(plan, "_records"):
+                        from src.application.relay_concerns import reconcile_continuation
+                        reconcile_continuation(plan, task)
+                        trace["analysis"] = intelligence.projection(plan, order)
+                        trace["analysis"]["complaint_relations"] = intelligence.complaint_relations(plan, turns)
                 facts, decision = self.resolve_turn(self.retail, order, task, current, plan=plan, scope=scope)
+                if hasattr(plan, "_records"):
+                    from src.application.relay_concerns import resolve as read_concerns
+                    facts, decision = read_concerns(plan, order, facts, decision, "chat", self.retail,
+                                                    getattr(self,"bound_reads",False))
+                    trace["need_links"] = plan._dispositions
             if explicit_human_request(current) and not conflicting:
                 decision.update(route="human", intent=None)
             trace.update(task_context=task, service_facts=facts, decision=decision)
@@ -156,7 +168,16 @@ class TaskAwareRelayChat(RelayPilotChat):
                 fallback = ("这轮先停下原事项，没有新增登记。" if locale == "zh"
                             else "I’ll leave the previous issue there. No new case was opened.")
             reply = fallback
-            if self.provider and not conflicting and not trace.get("analysis_issue"):
+            only_control = getattr(self, 'only_control', None)
+            prepare = getattr(self, 'planned_reply', None)
+            planned = (prepare(trace, turns, locale, 'chat', order, self.reply_issue)
+                       if prepare and not conflicting and not trace.get("analysis_issue") else None)
+            if planned:
+                reply = planned
+            elif only_control and only_control(facts, decision):
+                reply = ""
+                trace["control_only"] = True
+            elif self.provider and not conflicting and not trace.get("analysis_issue"):
                 if not self.stage(session, operation, object_id, "generating", "正在整理答复…"):
                     return self.finish_turn(session, operation, object_id, scope, trace, suppress=True)
                 options = dict(route=decision, locale=locale, channel="chat", plan=trace.get("plan"),
@@ -207,7 +228,8 @@ class TaskAwareRelayChat(RelayPilotChat):
                     trace["output_issue"] = type(error).__name__
             elif self.provider:
                 trace["output_issue"] = trace.get("analysis_issue") or "object_conflict"
-            source = "model" if reply != fallback else "task_record_reply"
+            source = (trace['draft_source'] if planned else "verified_control" if trace.get("control_only")
+                      else "model" if reply != fallback else "task_record_reply")
             reply = self.deliver(facts, decision, reply, locale)
             trace.update(reply=reply, draft_source=source,
                          service_result=decision["route"] if decision["route"] != "direct" else "answered")

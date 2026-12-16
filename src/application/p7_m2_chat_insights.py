@@ -36,7 +36,14 @@ def stage04a_mail(product, *, management=False, coverage=False):
         receipt = item.get("receipt") or {}
         analysis_state = ("failed" if trace.get("analysis_issue") else
                           "complete" if trace.get("plan") and trace.get("analysis_run") else "unavailable")
-        yield dict(id=item["case_id"], channel="email", label=run.email.subject, order_id=trace.get("bound_order"),
+        if management == "relay-events-v1" and analysis_state == "complete" and (
+                not rows or len(rows) != len(trace.get("complaint_relations", []))):
+            analysis_state = "failed"
+        extra={}
+        if management=='relay-v4':
+            from src.application.relay_v4_scope import limit_record, turn_limits
+            extra['turn_limits']=turn_limits([limit_record(trace)],texts,subject=run.email.subject)
+        yield dict(**extra,id=item["case_id"], channel="email", label=run.email.subject, order_id=trace.get("bound_order"),
                    message_count=1, texts=texts,
                    kind=feedback_kind(rows), status=item["state"], analysis_mode="model" if rows else "unknown",
                    sentiment=(trace.get("analysis") or {}).get("expressed_sentiment", "unknown"),
@@ -111,6 +118,9 @@ def project(chat):
                 analyzed_messages = scope.get("analysis_message_count", len(texts) if mode == "model" else 0)
                 state = ("incomplete" if analyzed_messages < len(texts) else "failed"
                          if scope.get("analysis_issue") else "complete" if mode == "model" else "unavailable")
+                if (getattr(chat, "complaint_management", False) == "relay-events-v1" and state == "complete"
+                        and (not shown or len(shown) != len(analysis.get("complaint_relations", [])))):
+                    state = "failed"
                 coverage = dict(analysis_state=state, analysis_issue=scope.get("analysis_issue"),
                                 business_execution=record.get("business"))
             rows.append(dict(

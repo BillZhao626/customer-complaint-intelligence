@@ -241,6 +241,20 @@ def call_model(provider, identity, stage, messages, input_hash, phase, *, protoc
         input_hash=input_hash, protocol=protocol, phase=phase))).invoke(messages)
 
 
+def handoff_seed(body, relations, registered, original):
+    """Local review draft only. A request, a handoff, and a business outcome are different."""
+    if not relations or not all((row.get("event") or {}).get("version")=="relay-v4" for row in relations):
+        return original
+    from src.application.relay_pilot import locale_for
+    if locale_for(body.strip().splitlines()[-1:])!="en":
+        return original
+    if registered:
+        return ("I can see your request for a review. Its outcome is still open. "
+                "You can add a correction here if needed.")
+    return ("I understand you’d like a staff member to review this conversation. "
+            "You can add a correction here if needed. You don’t need to repeat the details.")
+
+
 def bridge_run(ticket):
     email = EmailInput.model_validate(ticket["email"])
     analysis = ticket.get("analysis")
@@ -257,7 +271,7 @@ def bridge_run(ticket):
             ("和你希望的尺码或款式是否有货" if scope["size"] else "") +
             "。这一步是本地核查，等核实后你再决定是否办理。")
     # A routing-only failure is queued with zero invented analysis or reviewable draft.
-    projected = seed if analysis else ""
+    projected = handoff_seed(email.body, relations, ticket.get("registered"), seed) if analysis else ""
     call = dict(run_id=rid, raw=json.dumps(dict(reply=projected), ensure_ascii=False) if projected else None,
                 elapsed_ms=0.0, metadata=dict(dispatch_at=at, source="local_chat_case_projection"))
     run = make_run(dict(email=email.model_dump(), analysis=dict(data=analysis, call=dict(

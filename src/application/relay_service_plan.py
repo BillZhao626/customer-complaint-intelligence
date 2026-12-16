@@ -100,7 +100,7 @@ def complaint_status(store, order, need, current, excluded, task):
         line=line, tool="service_record")
 
 
-def exchange_check(store, order, task, current, needs, excluded, channel, facts, route):
+def exchange_check(store, order, task, current, needs, excluded, channel, facts, route, *, stated=None):
     request = {getattr(n, "focus", "standard"): n for n in needs if n.kind in {"exchange", "product"}}
     offers_entry = request.get("exchange_entry")
     policy = request.get("exchange_policy")
@@ -115,7 +115,7 @@ def exchange_check(store, order, task, current, needs, excluded, channel, facts,
     if not lines[0] or any(line != lines[0] for line in lines[1:]):
         return facts, route, []
     line = lines[0]
-    variants = {v.upper() for v in SIZE.findall(current)}
+    variants = {v.upper() for v in SIZE.findall(current)} if stated is None else set(stated)
     if not variants:
         variants = {v.upper() for n in bound for v in n.variants if SIZE.fullmatch(v)}
         if not variants and task.get("exchange_target") and task.get("line_id") == line["line_id"]:
@@ -138,6 +138,11 @@ def exchange_check(store, order, task, current, needs, excluded, channel, facts,
         return facts, route, []
     if task:
         task.update(line_id=line["line_id"], exchange_target=variant)
+    # Only the opt-in V4 route supplies the bound sizes. Leave the original route untouched.
+    basis = None
+    if stated is not None and offers_entry:
+        from src.application.relay_v4_bindings import exchange_quote
+        data, basis = exchange_quote(order, line, variant, data)
     replacement = [f for f in facts_for(order, line, variant, data) if f["tool"] in need_tools]
     if "get_garment_measurements" in need_tools and data["chest_cm"] is None:
         replacement.append(service.with_scope(order, "product", "measurement_unverified",
@@ -148,7 +153,8 @@ def exchange_check(store, order, task, current, needs, excluded, channel, facts,
         f.get("line_id") == line["line_id"] and f["key"] in {"inventory", "eligibility"} and f.get("variant") in {None, variant})]
     if offers_entry and route["route"] not in {"human", "bind"}:
         route = dict(route, route="direct", intent=None)
-        if data["submittable"] and channel == "chat" and not NO_CARD.search(current):
+        show = not NO_CARD.search(current)
+        if data["submittable"] and channel == "chat" and show:
             intent = dict(goal="核对换货资格", size=variant, condition="核实后再决定是否办理",
                           service_kind="exchange", line_id=line["line_id"])
             if not NO_HOLD.search(current):
@@ -160,11 +166,15 @@ def exchange_check(store, order, task, current, needs, excluded, channel, facts,
                 f"Use the confirmation card below to register a review for this item in {variant}. "
                 "Nothing has been submitted or reserved. A reservation requires your separate authorization "
                 "and staff verification that the item is unworn, unwashed and tagged.", line=line))
-        elif not NO_CARD.search(current):
+        elif show:
             replacement.append(action_fact(order, "exchange_confirmation_unavailable",
                 "当前条件下这里无法提供该商品的换码确认入口，本轮没有提交或预留。",
                 "The exchange confirmation option is unavailable for this item in its current state. Nothing was submitted or reserved.",
                 line=line))
+        if basis and show:
+            from src.application.relay_v4_terms import scope_control
+            control, = (f for f in replacement if f["tool"] == "service_capability")
+            scope_control(control, basis)
     if NO_CARD.search(current) and route["route"] in {"confirm", "evidence"}:
         route = dict(route, route="direct", intent=None)
     return revised + replacement, route, sorted(need_tools)
@@ -213,7 +223,12 @@ def finalize(store, order, task, current, plan, facts, route, *, channel="chat",
     if existing and route["route"] in {"general", "confirm"} and not route.get("intent"):
         route = dict(route, route="direct", intent=None)
 
-    facts, route, exchange_expected = exchange_check(store, order, task, current, needs, excluded, channel, facts, route)
+    stated = None
+    if hasattr(plan, "_delta"):
+        from src.application.relay_v4_bindings import stated_sizes
+        stated = stated_sizes(current)
+    facts, route, exchange_expected = exchange_check(store, order, task, current, needs, excluded, channel, facts,
+                                                      route, stated=stated)
     expected.extend(exchange_expected)
     offer_human = "staff_handoff" in focus or bool(existing and HANDOFF.search(current))
     if channel == "chat" and offer_human and route["route"] != "confirm":

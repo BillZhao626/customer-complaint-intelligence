@@ -1,5 +1,8 @@
 import React, {useEffect, useRef, useState} from 'react';
 
+import {personalFit} from './relay-reading-scope';
+import {LinkedReadings, readStatus, TurnLimits, type TurnLimit, type ExchangeContext, type ReplyStep} from './relay-linked-readings';
+
 type Bucket = {key:string; label:string; count:number; ids:string[]};
 type Repeat = {product_id:string; product:string; topic:string; orders:number; count:number; ids:string[]; skus?:string[]};
 type Issue = {id:string; case_id:string; name:string; order_id:string|null; product:string|null; source:string;
@@ -11,14 +14,17 @@ type Coverage = {total:number; complete:number; failed:number; incomplete:number
   without_active_complaint:number};
 type Summary = {sources:Bucket[]; branches:Bucket[]; products:Bucket[]; states:Bucket[]; repeats:Repeat[];
   issues:Record<string,Issue>; cases:Case[]; repeated_mentions:number; priority:string[]; coverage?:Coverage;
+  quality_signals?:{case_id:string;id:string;order_id:string;topic:string;risk:string;complaint:boolean}[];
   without_active_complaint?:string[]};
 type Quote = {turn:number; quote:string};
-type Detail = Case & {texts:string[]; receipt:string|null; analysis_version:string|null;
+type Detail = Case & {turn_limits?:TurnLimit[]; exchange_context?:ExchangeContext[]; texts:string[]; receipt:string|null; analysis_version:string|null;
   business_execution?:{status_text:string; request_id:string; receipt_id?:string; reservation_id?:string}; issues:{
   id:string; name:string; kind:string; product:string|null; line_id:number|null; source:string; issue_status:string;
   sku?:string; reported_category?:string;
   topic:string; branch:string|null; turn:number; evidence:string[]; sentiment:string; experience:string;
-  outcome_evidence:Quote|null; previous_mentions:Quote[];
+  outcome_evidence:Quote|null; previous_mentions:Quote[]; event?:{personal_fit?:boolean;mentions:Quote[];risk:string;subject_span?:{quote:string};target_evidence?:Quote;
+    concern_id?:string; read?:string; lookup?:string; target?:string; change_span?:Quote|null;
+    history?:ReplyStep[]};
 }[]};
 
 const names:Record<string,string> = {
@@ -36,6 +42,8 @@ const names:Record<string,string> = {
   product_quality:'商品质量', product_specification:'商品规格不符', order_fulfillment:'订单履约 · 发错商品',
   shipping:'物流与履约', store:'门店服务', support:'在线客服', after_sales:'售后', billing:'账单',
   product:'商品', unspecified:'来源待核查',
+  catalog:'商品说明', ordered:'订单规格', review_material:'核查材料提示', return_terms:'退货条件',
+  exchange_terms:'换货条件', inventory:'库存', procedure:'办理流程',
 };
 const label = (key:string) => names[key] || key;
 
@@ -157,6 +165,11 @@ export function ComplaintIntelligence() {
             {repeat.skus&&<small>{repeat.count} 项 · {repeat.skus.length} 个 SKU</small>}</button>;
         })}</div>
       </section>
+      {!!summary.quality_signals?.length&&<details><summary>商品质量线索 · {summary.quality_signals.length} 项（含未表达投诉的报告）</summary>
+        <div className="research-member-list">{summary.quality_signals.map(item=>
+          <button key={item.id} onClick={e=>open(item.case_id,item.id,e.currentTarget)}>
+            {item.order_id} · {label(item.topic)} · {item.complaint?'投诉':'仅报告'}{item.risk==='safety'?' · 安全待核查':''}
+          </button>)}</div></details>}
       {group('当前投诉来源','source-',summary.sources)}
       {group('被投诉门店','branch-',summary.branches)}
       {group('关联商品','product-',summary.products)}
@@ -173,14 +186,28 @@ export function ComplaintIntelligence() {
       {detail&&<><header><div><small>{detail.channel==='email'?'客户邮件':'客户聊天'} · {detail.order_id||'订单待核实'}</small>
         <h2>{detail.label}</h2></div><button onClick={()=>dialog.current?.close()}>关闭 · 返回投诉统计</button></header>
         {detail.analysis_state&&detail.analysis_state!=='complete'&&<p>{label(detail.analysis_state)}。该记录尚未纳入投诉统计。</p>}
+        <TurnLimits items={detail.turn_limits} exchange={detail.exchange_context}/>
         {[...detail.issues].sort((a,b)=>Number(b.id===activeIssue)-Number(a.id===activeIssue)).map(issue=>
           <article className="research-issue" key={issue.id}>
-            <b>{issue.name} · {label(issue.kind)} · {label(issue.issue_status)}</b>
+            <b>{issue.name} · {personalFit(issue.event)?'个人穿着感受':label(issue.kind)} · {label(issue.issue_status)}</b>
             <p>报告来源 {label(issue.reported_category||issue.source)} · 责任待核查 · 表达 {label(issue.sentiment)} · 体验 {label(issue.experience)}</p>
             <p>业务对象 {[issue.product,issue.sku,issue.branch].filter(Boolean).join(' · ') || '待核实'}</p>
+            {issue.event?.concern_id&&<p>咨询依据 {label(issue.event.read||'unknown')} · {readStatus(issue.event.lookup||'unknown')}
+              <small>　查询状态不代表已经解决</small></p>}
+            {issue.event?.history?.map(step=><details key={step.turn+'-'+step.reply_sha}>
+              <summary>第 {step.turn} 轮 · {step.draft?'待审原稿':'客户可见回复'} · {step.spans.length?'查看对应答复':'未定位到答复'}</summary>
+              <LinkedReadings step={step} event={issue.event} fallback={issue.evidence}/>
+              {step.spans.map((s,i)=><blockquote key={i}>{s.text}</blockquote>)}
+              <small>原始版本指纹 {step.reply_sha.slice(0,12)} · 已答复不代表已解决</small>
+            </details>)}
+            {issue.event?.subject_span&&<blockquote><small>邮件标题 · </small>{issue.event.subject_span.quote}</blockquote>}
+            {issue.event?.target_evidence&&<blockquote><small>规格来源 · 第 {issue.event.target_evidence.turn} 轮 · </small>{issue.event.target_evidence.quote}</blockquote>}
             {issue.evidence.map(text=><blockquote key={text}><small>{detail.channel==='email'?'邮件正文':'第 '+issue.turn+' 轮'} · </small>{text}</blockquote>)}
             {issue.outcome_evidence&&<blockquote><small>客户状态确认 · 第 {issue.outcome_evidence.turn} 轮 · </small>
               {issue.outcome_evidence.quote}</blockquote>}
+            {issue.event?.mentions.slice(1).filter(m=>m.turn===issue.turn &&
+              !issue.event?.history?.some(h=>h.turn===m.turn)).map((m,i)=>
+              <blockquote key={i}><small>同轮补充 · </small>{m.quote}</blockquote>)}
             {!!issue.previous_mentions.length&&<details><summary>查看跨轮证据</summary>
               {issue.previous_mentions.map(item=><blockquote key={item.turn+item.quote}><small>第 {item.turn} 轮 · </small>
                 {item.quote}</blockquote>)}</details>}

@@ -214,8 +214,11 @@ def literal(quote, current, turns):
     return quote if any(quote in text for text in [current, *turns] if text) else ""
 
 
-def analyze(provider, identity, turns, phase, *, order=None, subject=None, staff_replies=(), task_context=None,
+def analyze(provider, identity, turns, phase, *, order=None, subject=None, staff_replies=(), task_context=None, previous_analysis=None,
             grounded=False, lifecycle=False, service_planning=False, complaint_management=False):
+    if complaint_management == 'relay-v4':
+        from src.application.relay_v4_analysis import analyze as analyze_delta
+        return analyze_delta(provider,identity,turns,phase,order,previous_analysis,task_context,subject)
     # Expose only object labels for disambiguation at interpretation time.
     items = [dict(name=line["name"], name_en=english_name(line), variant=line["variant"])
              for line in order["line_items"]] if order else []
@@ -244,7 +247,9 @@ def analyze(provider, identity, turns, phase, *, order=None, subject=None, staff
             }
             if previous := task_context.get("previous_displayed_reply"):
                 payload["task_context"]["previous_displayed_reply"] = previous if complaint_management in (
-                    "stage07a", "stage07a-retained") else previous[:400]
+                    "stage07a", "stage07a-retained", "relay-events-v1", "relay-concerns", "relay-concerns-service") else previous[:400]
+    concerns = complaint_management in ("relay-concerns", "relay-concerns-service")
+    events = complaint_management == "relay-events-v1" or concerns
     tool = PLAN_TOOL
     schema = Plan
     if grounded:
@@ -254,7 +259,17 @@ def analyze(provider, identity, turns, phase, *, order=None, subject=None, staff
 
             schema = ServicePlan
             instruction += "\n" + SERVICE_NEEDS
-        if complaint_management:
+        if events:
+            from src.application.relay_events import Extraction, INSTRUCTIONS, anchors, compile_events
+
+            payload["customer_messages"], spans = anchors(turns)
+            schema = Extraction
+            instruction += "\n" + INSTRUCTIONS
+            if concerns:
+                from src.application.relay_concerns import Joint, INSTRUCTION
+                schema = Joint
+                instruction += "\n" + INSTRUCTION
+        elif complaint_management:
             from src.application.relay_complaint_analysis import ComplaintPlan, COMPLAINT_INSTRUCTIONS
 
             schema = ComplaintPlan
@@ -269,14 +284,22 @@ def analyze(provider, identity, turns, phase, *, order=None, subject=None, staff
 
             parameters = compact_schema(parameters)
         tool = {"type": "function", "function": {**PLAN_TOOL["function"], "parameters": parameters}}
-        instruction += "\n" + (LIFECYCLE_RELATIONS if lifecycle else ISSUE_RELATIONS)
+        if not events:
+            instruction += "\n" + (LIFECYCLE_RELATIONS if lifecycle else ISSUE_RELATIONS)
     result = provider.invoke(identity+":analysis", "interpret",
         [("system", instruction), ("human", json.dumps(payload, ensure_ascii=False))], tool=tool, phase=phase)
     try:
         plan = schema.model_validate(result["tool_args"])
-    except ValidationError as error:
+        if events:
+            extracted = plan.needs
+            plan = compile_events(plan, spans, items)
+            if concerns:
+                plan = plan.model_copy(update={"needs": extracted})
+    except ValueError as error:
         raise InterpretationRejected(result) from error
-    if grounded:
+    if events:
+        issues = plan.issues
+    elif grounded:
         by_anchor = {}
         if lifecycle:
             from src.application.relay_issue_lifecycle import locate_reported_issue, reconcile_reported_actor
@@ -299,7 +322,7 @@ def analyze(provider, identity, turns, phase, *, order=None, subject=None, staff
              for n in plan.needs if literal(n.quote, subject if len(turns) == 1 else None, turns[-1:])]
     # Multiple references to the same active task must not produce multiple proposals.
     unique = {(n.kind, n.mode, n.item, n.separate, tuple(n.variants), getattr(n, "focus", None)): n for n in needs}
-    if lifecycle:
+    if lifecycle and not events:
         from src.application.relay_issue_lifecycle import reconcile_stock_question
 
         issues = reconcile_stock_question(issues, list(unique.values()), turns, task_context, order, plan.locale, LifecycleIssue)
@@ -310,9 +333,22 @@ def analyze(provider, identity, turns, phase, *, order=None, subject=None, staff
         current = [i for i in issues if i.state == "current"]
         labels["complaint_intent"] = ("yes" if any(i.kind == "complaint" for i in current) else
                                       "uncertain" if plan.complaint_intent == "uncertain" else "no")
-    return plan.model_copy(update=dict(issues=issues, needs=list(unique.values()), **labels,
+    if concerns:
+        from src.application.relay_concerns import carry_condition
+        needs += carry_condition(extracted, previous_analysis, turns, order)
+        unique = {(n.kind,n.mode,n.item,n.focus,tuple(n.variants),
+                   (n.read,n.quote) if n.mode=="question" else None):n for n in needs}
+    validated = plan.model_copy(update=dict(issues=issues, needs=list(unique.values()), **labels,
         material_unavailable_quote=literal(plan.material_unavailable_quote, subject, turns),
-        history_reference=literal(plan.history_reference, None, turns[-1:]))), result
+        history_reference=literal(plan.history_reference, None, turns[-1:])))
+    if concerns:
+        from src.application.relay_concerns import align
+        rejected=[dict(reason="not_current_literal" if not literal(n.quote, None, turns[-1:]) else "duplicate",
+                       index=j, previous_quote=literal(n.quote,None,turns[:-1])) for j,n in enumerate(extracted)
+                  if not any(n.quote==v.quote for v in validated.needs)]
+        validated = align(validated, turns, order, previous_analysis, (task_context or {}).get("current_binding",{}),
+                          complaint_management=="relay-concerns-service", rejected, extracted)
+    return validated, result
 
 
 def recover_statement_need(plan, current_text):
@@ -362,7 +398,7 @@ def billing_facts_reply(plan, facts, route, locale):
 def projection(plan, order):
     primary = (order or {}).get("line_items", [{}])[0]
     issues = []
-    view = plan.issues
+    view = getattr(plan, "_records", plan.issues)
     if isinstance(plan, GroundedPlan):
         current = [i for i in view if i.state == "current"]
         view = current or [i.model_copy(update={"kind": "other", "request": ""}) for i in view]
@@ -388,12 +424,19 @@ def complaint_relations(plan, turns):
     if not isinstance(plan, GroundedPlan):
         return []
     rows = []
-    for issue in plan.issues:
-        start = turns[issue.turn - 1].index(issue.evidence)
+    additions = []
+    if getattr(plan.issues[0], "event", None) and not hasattr(plan, "_records"):
+        from src.application.relay_events import linked_questions
+        additions = linked_questions(plan, turns)
+    for issue in [*getattr(plan, "_records", plan.issues), *additions]:
+        link = getattr(issue, "event", None)
+        start = link["mentions"][0]["start"] if link else turns[issue.turn - 1].index(issue.evidence)
         rows.append(dict(name=issue.object, kind=issue.kind, source=SOURCES[issue.source],
             sentiment=issue.sentiment, experience=issue.experience, state=issue.state,
             responsibility="未核实", evidence=[issue.evidence], turn=issue.turn,
             start=start, end=start + len(issue.evidence), requests=[issue.request] if issue.request else []))
+        if link:
+            rows[-1]["event"] = link
         if hasattr(issue, "topic"):
             rows[-1]["topic"] = issue.topic
             if issue.outcome != "none" and issue.outcome_quote and turns[-1].count(issue.outcome_quote) == 1:
@@ -526,6 +569,9 @@ def compose_messages(turns, facts, *, route, locale, channel, direct=False, subj
                      plan=None, staff_replies=(), rewrite=None, task_context=None, scoped_writer=False, fidelity=False,
                      claim_contract=False):
     """Build the writer request. The direct control shares scope and authority with the product."""
+    if 'v4' in route:
+        from src.application.relay_v4 import messages
+        return messages(facts,route,locale,channel,staff_replies,rewrite)
     evidence = [dict(key=f["key"], text=customer_fact(f, locale),
                      value=f["value"], variant=f.get("variant"), line_id=f.get("line_id"), record=f.get("tool"),
                      return_id=f.get("return_id"),
@@ -562,6 +608,10 @@ def compose_messages(turns, facts, *, route, locale, channel, direct=False, subj
             "condition": literal(intent.get("condition"), None, turns),
         }
     instruction = REPLY
+    if "question_reads" in route:
+        from src.application.relay_concerns import WRITER
+        instruction += "\n" + WRITER
+        payload["question_reads"] = route["question_reads"]
     if not direct and plan and any("state" in issue for issue in plan.get("issues", ())):
         payload["current_customer_issues"] = [issue for issue in plan["issues"] if issue["state"] == "current"]
         instruction += ("\nUse the current issues to cover separate needs and acknowledge relevant concerns. "
@@ -618,6 +668,9 @@ def compose_messages(turns, facts, *, route, locale, channel, direct=False, subj
             "action after your response. Answer the current factual questions and acknowledge the details "
             "and restrictions. Leave button instructions and business execution status to that action copy."
         )
+    if route.get("read_boundary"):
+        from src.application.relay_bound_reads import writer_view
+        instruction += writer_view(payload,route)
     if rewrite:
         instruction += "\nCorrection for the rejected draft: " + REWRITE_GUIDANCE[rewrite]
     return [("system", instruction), ("human", json.dumps(payload, ensure_ascii=False))]

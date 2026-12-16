@@ -34,7 +34,7 @@ def locale_for(turns):
 
 def read_context(provider, identity, email, turns, phase, order, material, *,
                  channel, subject=None, strict=False, staff_replies=(), edited=None, grounded=False, lifecycle=False,
-                 evidence_store=None, service_planning=False, complaint_management=False):
+                 evidence_store=None, service_planning=False, complaint_management=False, bound_reads=False):
     locale = locale_for(turns[-1:])
     try:
         plan, interpretation = intelligence.analyze(provider, identity, turns, phase, order=order, subject=subject,
@@ -88,11 +88,16 @@ def read_context(provider, identity, email, turns, phase, order, material, *,
             if decision["route"] == "confirm" and not any(n.kind == "complaint" and n.mode == "request"
                                                           for n in plan.needs):
                 decision = dict(decision, route="direct", intent=None)
+    if hasattr(plan, "_records"):
+        from src.application.relay_concerns import resolve as read_concerns
+        facts, decision = read_concerns(plan, order, facts, decision, channel, evidence_store, bound_reads)
     trace = dict(analysis=analysis, plan=plan.model_dump() if plan else None,
                 analysis_run=interpretation, analysis_issue=issue, service_facts=facts,
                 decision=decision, locale=locale)
     if grounded:
         trace["complaint_relations"] = intelligence.complaint_relations(plan, turns)
+    if hasattr(plan, "_records"):
+        trace["need_links"] = plan._dispositions
     return trace
 
 
@@ -100,6 +105,13 @@ def draft(provider, identity, trace, turns, phase, channel, subject=None, *, str
     facts, decision, locale = trace["service_facts"], trace["decision"], trace["locale"]
     outcome, failure = None, trace["analysis_issue"]
     if not failure:
+        if (channel == 'email' and decision.get('v4')
+                and claim_guard and fidelity and not staff_replies):
+            from src.application.relay_v4 import planned_reply
+            checked = planned_reply(trace, turns, locale, channel, order)
+            if checked:
+                trace.update(reply=checked, service_result='answered')
+                return
         if channel == "email":
             text = intelligence.billing_facts_reply(trace["plan"], facts, decision, locale)
             source = "billing_facts"
@@ -364,11 +376,14 @@ class RelayPilotMail:
                              channel="email", subject=subject, strict=strict_transport, staff_replies=staff_replies,
                              grounded=self.grounded, lifecycle=self.lifecycle,
                              evidence_store=self.orders if self.fidelity else None,
-                             service_planning=self.service_planning, complaint_management=self.complaint_management)
+                             service_planning=self.service_planning, complaint_management=self.complaint_management,
+                             bound_reads=getattr(self,"bound_reads",False))
         trace.update(input_scope=admission, bound_order=order["id"] if order else None,
                      provider_staff_hashes=[digest(text) for text in staff_replies])
         draft(self.provider, identity, trace, turns, self.phase, "email", subject, strict=strict_transport,
               staff_replies=staff_replies, fidelity=self.fidelity, order=order, claim_guard=self.claim_guard)
+        if getattr(self, "preview_guard", None):
+            self.preview_guard(trace, turns)
         started = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         interpretation, reply = trace["analysis_run"], trace["reply_run"]
         rid = reply["request_id"] if reply else digest([identity, email.body])
@@ -389,6 +404,10 @@ class RelayPilotMail:
             parameters=dict(result.config.parameters, arm=arm, product_build=build,
                             context_hash=context_hash, product_transport="bounded_deepseek", source="relay_pilot_mail")))
         metadata = dict(result.metadata, relay_pilot=trace)
+        if trace.get('draft_source') == 'verified_policy':
+            metadata.update(evidence_identity='VERIFIED_REVIEW_PERIODS', reply_run_id=None)
+        if trace.get('draft_source') == 'verified_price':
+            metadata.update(evidence_identity='VERIFIED_OPTION_PRICE', reply_run_id=None)
         if fact_draft:
             metadata.update(evidence_identity="SCOPED_STORE_FACTS_DRAFT", reply_run_id=None)
         return result.model_copy(update=dict(config=config, cohort_id=config.cohort_id,
