@@ -21,6 +21,7 @@ from src.application.relay_exchange import facts_for, garment_measurement
 from src.application.relay_response_fidelity import Verdict, sentences
 from src.application.relay_service_plan import deliver
 from src.application.relay_v4_analysis import PROFILE
+from src.application.relay_v4_staff import staff_summary
 from src.infrastructure.relay_exchange import quote, garment_record
 from src.infrastructure.relay_ledger import packed
 from src.domain.contracts import digest
@@ -47,7 +48,11 @@ def fetch(store,order,line,prop,size):
             return [],'NOT_ACCESSIBLE'
         with closing(store.connect()) as db:
             data,status=garment_record(db,order['id'],line['line_id'],line['sku'],size)
-        return ([garment_measurement(order,line,size,data)] if data else []),status
+        if not data:
+            return [],status
+        record=garment_measurement(order,line,size,data)
+        record.update(ordered_variant=line.get('variant'),chest_cm=data['chest_cm'])
+        return [record],status
     if prop in ('price','stock') and size and store:
         with closing(store.connect()) as db:
             data=quote(db,order['id'],line['line_id'],size)
@@ -126,7 +131,7 @@ def resolve(plan,order,facts,decision,channel,store):
             selected,state=request.lookup(fetch,store,order,line,link.get('read_limit'),facts)
             for f in selected:
                 if link['property']=='ordered':
-                    f=authority.order_basis(order,f,link['mentions'],delta['turn'])
+                    f=authority.order_basis(order,f,link['mentions'],delta['turn'],disputed=i.kind=='complaint')
                 if f not in facts:
                     facts.append(f)
                 indices.append(facts.index(f))
@@ -137,10 +142,14 @@ def resolve(plan,order,facts,decision,channel,store):
             target=link.get('target',''),state=state,facts=indices)
         if (viewpoint:=link.get('own_view')) and viewpoint['turn']==delta['turn']:
             item.update(words=viewpoint['quote'],response='Acknowledge only the stated appreciation. Do not attribute any other property or experience to this customer.')
+        if (impact:=link.get('consequence')) and impact['turn']==delta['turn']:
+            item.update(words=i.evidence,reported_consequence=impact['quote'])
         if link.get('personal_fit'):
             item.update(kind='personal_fit',response='Personal fit only. Acknowledge briefly in the answer without assuming a fault or recommending a size.')
         if link['task_id'] in requests and request.attribute:
             coverage[-1]['attribute']=request.attribute
+            if request.attribute=='chest_cm' and state=='FOUND' and len(indices)==1:
+                coverage[-1]['record_sha']=digest(facts[indices[0]])
         if link['task_id'] in requests and len(questions)>1:
             item.update(words=questions[0],qualifiers=questions[1:])
             coverage[-1]['qualifiers']=questions[1:]
@@ -224,6 +233,13 @@ def resolve(plan,order,facts,decision,channel,store):
         terms.bind(item,line,rule,fields)
         support.document_scope(item,fields)
         authority.bind(item,link,delta['texts'])
+        authority.bind_review(item,link,plan._records)
+        if (item['field']=='ordered' and len(fields)==1 and
+                fields[0].get('evidence_scope',{}).get('limits',{}).get('actual_parcel_contents')=='NOT_QUERIED'):
+            item.update(parcel='NOT_QUERIED',customer_report=[s['quote'] for s in link['mentions'] if s['turn']==delta['turn']])
+            if (check:=link.get('purchase_check')) and check['turn']==delta['turn'] and check in link['mentions']:
+                item['purchase_check']=check['quote']
+            item['response']='Compare the reported label with the ordered option only. No inference about shipment or physical contents.'
         operations.timing(item,order,line,delta['texts'][-1],fields)
         if item.get('quantity_requested') and line and link['property']=='contents':
             extra,_=fetch(store,order,line,'ordered','')
@@ -252,10 +268,13 @@ def resolve(plan,order,facts,decision,channel,store):
     units=contract.response_units(view,facts,decision)
     if units:
         view['response_units']=units
-    else:
+    if not contract.shared_reply(view):
         for item in tasks:
             if item['kind']=='complaint' and item['state']=='NOT_QUERIED':
                 item.setdefault('response','Acknowledge a report, no blame. If open, offer a short, relevant way to clarify it. Do not demand visits, uploads or repeat details.')
+    quantity=contract.purchased_quantity(view,coverage,facts)
+    if quantity:
+        view['purchased_quantity']=quantity
     group=contract.policy_group(view,facts,coverage)
     if group:
         view['verified_answer']=group
@@ -284,7 +303,7 @@ purchased option, not a list of possibilities. Distinguish unit count from conte
 {verification} A record does not prove an unlisted detail. Never promise a follow-up or what
 anybody will do. A photo the customer has is NOT a received upload. Review hints are suggestions. Never request
 fault reproduction, especially electrical. Do not ask for photos or data unless the customer asks what
-to supply or a verified control requires it. Do not address unrequested refunds or replacements. Return and exchange windows are different and subject to review.
+to supply or a verified control requires it. Do not address unrequested refunds or replacements. Compare periods only from both verified amounts. Approval requires review.
 Never claim a submission, cancellation, escalation, reservation, replacement, future service or blame. Do not
 suggest a remedy the customer declined. If automatic control text is supplied it will be shown separately; omit
 its instructions, status and availability from your own prose. Still address the target and customer issue.
@@ -524,6 +543,8 @@ def guard(text,turns,facts,route,channel,locale,order=None,full_guard=None):
         issue='unsupported_followup'
     elif any(terms.unverified_location(t,result) for t in tasks):
         issue='unsupported_followup'
+    elif terms.unsupported_comparison(result,tasks,facts,route.get('question_reads',()),order):
+        issue='unsupported_followup'
     elif (terms.DENIED_WINDOW.search(result) and tasks and all(t.get('window') for t in tasks)):
         issue='unsupported_followup'
     elif any(t.get('window') for t in tasks) and terms.CONFLICT.search(result) and sum(t['kind']=='inquiry' for t in tasks)==1:
@@ -541,11 +562,16 @@ def guard(text,turns,facts,route,channel,locale,order=None,full_guard=None):
     elif any(context_links.missing_measurement(body,[t for t in tasks if t['id'] in ids] or tasks,facts)
              for ids,body in accepted):
         issue='unsupported_claim'
+    elif authority.diagnosis(result,tasks):
+        issue='unsupported_followup'
+    elif authority.asserts_parcel(result,tasks):
+        issue='unsupported_claim'
     elif ground.unread_document(result,facts) or support.unresolved_document(result,tasks):
         issue='unsupported_followup'
     elif (authority.DELEGATION.search(text) or authority.DELEGATION.search(result)
           or operations.external_commitment(result) or context_links.unverifiable_ticket(result)
-          or context_links.FUTURE_CHANNEL.search(result) or context_links.phone_guarantee(result)):
+          or context_links.EMAIL_COMMITMENT.search(result) or context_links.FUTURE_CHANNEL.search(result)
+          or context_links.phone_guarantee(result)):
         issue='unsupported_notification'
     elif terms.FUTURE.search(result) or PROMISE.search(result) or FILED.search(result):
         issue='unsupported_notification'
@@ -623,15 +649,19 @@ def finish(trace,turns):
 def planned_reply(trace,turns,locale,channel,order,full_guard=None):
     """An optional source of a draft. Every draft still passes delivery validation and mail review."""
     route,facts=trace['decision'],trace['service_facts']
-    comparison=contract.comparison_only(route,facts,locale,order)
-    raw=comparison or contract.planned_reply(route,facts,locale,order)
+    option=contract.single_option(route,facts,locale,order)
+    quantity=contract.quantity_reply(route,facts,locale,order)
+    raw=option or quantity or contract.planned_reply(route,facts,locale,order)
     if not raw:
         return
     verdict=guard(raw,turns,facts,route,channel,locale,order,full_guard)
     if verdict.issue:
         return
+    source='verified_order' if quantity else 'verified_policy'
+    if option:
+        source='verified_measurement' if facts[0]['tool']=='get_garment_measurements' else 'verified_price'
     trace.update(fidelity=verdict.trace(),read_only_fast_path=True,reply_run=None,
-                 draft_source='verified_price' if comparison else 'verified_policy',program_draft=raw,output_issue=None)
+                 draft_source=source,program_draft=raw,output_issue=None)
     return verdict.text
 
 
@@ -723,6 +753,7 @@ class UnifiedChat(BoundChat):
 
 
 class UnifiedMail(BoundMail):
+    staff_summary=staticmethod(staff_summary)
     complaint_management=PROFILE
     claim_guard=staticmethod(guard)
     preview_guard=staticmethod(finish)

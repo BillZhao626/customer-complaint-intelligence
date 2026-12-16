@@ -387,13 +387,15 @@ class RelayPilotMail:
         started = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         interpretation, reply = trace["analysis_run"], trace["reply_run"]
         rid = reply["request_id"] if reply else digest([identity, email.body])
+        projection = getattr(self, "staff_summary", None)
         result = make_run(dict(email=email.model_dump(), analysis=dict(data=trace["analysis"],
             call=dict(run_id=interpretation["request_id"] if interpretation else rid)),
             replies={"A_GUIDED": dict(reply=trace["reply"], runtime=dict(facts=[], events=[]), call=dict(
                 run_id=rid, raw=json.dumps(dict(reply=trace["reply"]), ensure_ascii=False),
                 elapsed_ms=reply["elapsed_ms"] if reply else 0.0,
                 metadata=dict(dispatch_at=started, provider_body_deltas=reply["body_deltas"] if reply else 0)))},
-            dataset_role="SOURCE_GROUNDED_DEVELOPMENT", annotation_status="AI_PROVISIONAL_NOT_HUMAN_GOLD"))
+            dataset_role="SOURCE_GROUNDED_DEVELOPMENT", annotation_status="AI_PROVISIONAL_NOT_HUMAN_GOLD"),
+            staff_summary=projection(trace, turns, subject) if projection else None)
         fact_draft = trace.get("draft_source") == "billing_facts"
         arm = "Relay Store 账单核对草稿" if fact_draft else "Relay Store 候选"
         build = ("relay-stage06a" if self.complaint_management else "relay-stage05a" if self.service_planning else "relay-stage04b-r1" if self.claim_guard else "relay-stage04b" if self.fidelity else "relay-stage04a-r1" if self.lifecycle else
@@ -406,6 +408,10 @@ class RelayPilotMail:
         metadata = dict(result.metadata, relay_pilot=trace)
         if trace.get('draft_source') == 'verified_policy':
             metadata.update(evidence_identity='VERIFIED_REVIEW_PERIODS', reply_run_id=None)
+        if trace.get('draft_source') == 'verified_measurement':
+            metadata.update(evidence_identity='VERIFIED_GARMENT_MEASUREMENT',reply_run_id=None)
+        if trace.get('draft_source') == 'verified_order':
+            metadata.update(evidence_identity='VERIFIED_ORDERED_QUANTITY',reply_run_id=None)
         if trace.get('draft_source') == 'verified_price':
             metadata.update(evidence_identity='VERIFIED_OPTION_PRICE', reply_run_id=None)
         if fact_draft:

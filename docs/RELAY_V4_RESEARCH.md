@@ -24,6 +24,14 @@ python -B verify_review.py
 
 In `web-client` run `npm ci`, `npm test` and `npm run build`. These tests need no model key. They check program behavior on constructed fixtures. They cannot establish model quality across new families, human preference or deployment readiness.
 
+## Scope of the current research update
+
+The opt-in mail and chat paths bind each requested read to an order line and a source span. A duration comparison requires separate return and exchange records with the same order, line, policy and effective date. The direct reply path checks the amounts against the authorized store before rendering a response. A customer's preferred physical characteristics cannot establish a purchased measurement. An order answer uses the recorded variant and a matching unit.
+
+The staff summary uses verifiable words from the conversation and the subject. An unsupported span causes a review notice. The current store and a corrected location remain distinct. An earlier incident can provide evidence for a corrected location without becoming a new incident. The summary cannot approve a draft or authorize a transaction.
+
+Run the additional offline controls with `python -B -m unittest tests.test_relay_v4_scoped_facts tests.test_relay_v4_staff`. These use small constructed examples. This source update does not include the evaluation corpus, private model conversations, service data or a release decision.
+
 ## Compatibility
 
 Do not connect this branch to a production mailbox, payment service or fulfillment system. Use a fresh local store. To leave this experiment, stop its process and use the stable checkout with its own untouched data. Do not import experimental case history into the stable store. The release version and migration policy remain subject to a separate review.

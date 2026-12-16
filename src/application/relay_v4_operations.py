@@ -89,7 +89,7 @@ def remedy_antecedent(action,clause,spans):
 # A second sentence may ask for the duration of the very same window.
 # The action, line, contact and antecedent must agree. Preserve BOTH quotes.
 DURATION=re.compile(
-    r"\s*(?:and |so |then )?(?:how (?:long|much time|many days?|many weeks?) (?:do|would|will) (?:i|we) have(?: for (?:that|this|it))?|"
+    r"\s*(?:and |so |then )?(?:how (?:long|much time|many days?|many weeks?) (?:do|would|will) (?:i|we) (?:have|get)(?: for (?:that|this|it))?|"
     r"how (?:many days?|long) (?:would (?:it|that) be|is (?:it|that|the window)))\s*[?!. ]*|"
     r"\s*(?:那|所以|还|一共|总共|具体|最长|我|我们|可以|会|能|算|有|是)*(?:多长时间|多久|几天|多少天)[啊呀呢吗？。 ]*",re.I)
 
@@ -236,6 +236,50 @@ def policy_reads(d,items,clause):
     return shared_actions(clause)
 
 
+def policy_items(items,spans,lines,history,excluded,now,premises,links):
+    """Compile one policy comparison per bound line, including deictic duration refinements.
+
+    Order cardinality says nothing about the scope of this question. On multi-line
+    orders require one authorized SKU AND an explicit local or prior subject anchor.
+    Reject an incompatible item, change, competing remedy or non-duration qualifier.
+    """
+    from src.application.relay_v4_grounding import item_for
+    previous={r.event.get('line_id') for r in history
+              if r.kind=='inquiry' and r.state=='current' and r.event.get('line_id')}
+    consumed=set()
+    for d in items:
+        if id(d) in consumed:
+            continue
+        head=spans[d.clause]
+        axes=policy_reads(d,items,head['quote'])
+        candidates=[l for l in lines.values() if (not d.sku or l['sku']==d.sku)
+                    and l['line_id'] not in excluded]
+        if not axes or len(candidates)!=1 or head['turn']!=now:
+            yield d
+            continue
+        line=candidates[0]
+        if len(lines)>1:
+            subjects={x.sku for x in items if x.sku and spans[x.clause]['turn']==now}
+            names=[item_for(s['quote'],lines.values()) for s in spans.values() if s['turn']==now]
+            named={l['line_id'] for l in names if l}
+            if subjects!={line['sku']} or (named or previous)!={line['line_id']}:
+                yield d
+                continue
+        tail=[v for v in items if v.clause==d.clause+1 and v.role=='question'
+              and v.change=='none' and not v.prior and v.read in (*ACTIONS,'procedure','none')
+              and (not v.sku or v.sku==line['sku']) and spans[v.clause]['turn']==now
+              and DURATION.fullmatch(spans[v.clause]['quote'])]
+        refine=[spans[tail[0].clause]] if len(tail)==1 else []
+        if refine:
+            consumed.add(id(tail[0]))
+        links.append(dict(reason='scoped_periods',clause=d.clause,line=line['line_id'],
+                          operations=axes,refinement=refine))
+        for action in axes:
+            row=d.model_copy(update=dict(read=action,prior=0,words=head['quote'].strip()))
+            premises[id(row)]=[*premises.get(id(d),[]),*refine]
+            yield row
+
+
 def simple_comparison(text):
     """A narrow proof for the optional local composer. Mixed questions go to the Writer."""
     clauses=[x.strip() for x in re.split('[。!?！？\n]+|[.](?:\\s|$)',text) if x.strip()]
@@ -243,9 +287,12 @@ def simple_comparison(text):
     if len(head)!=1 or re.search(r'\d|[,，;；:]|如果|条件|超过|延期|限于|剩|(?:还|再)有|'
         r'\b(?:left|remaining|date|extend|late|if|unless|after|before|until|eligible|already|which|why)\b',head[0],re.I):
         return False
-    return sum(text.count(c) for c in '?？') <= 1 and not any(
+    tails=[s for s in clauses if DURATION.fullmatch(s)]
+    if tails and (len(tails)!=1 or clauses[-1]!=tails[0] or clauses[-2]!=head[0]):
+        return False
+    return sum(text.count(c) for c in '?？') <= 1+len(tails) and not any(
         SECONDARY.search(s) or TIME.search(s) or any(p.search(s) for p in ACTIONS.values())
-        for s in clauses if s != head[0])
+        for s in clauses if s != head[0] and s not in tails)
 
 
 def option_and_lookup(first,prop,size,clause,span):

@@ -113,17 +113,27 @@ def classify(part, facts, route, order):
     order_ids = {m.upper() for m in service.ORDER_REFERENCE.findall(COLON_SKU.sub("", part))}
     if order_ids - allowed_ids:
         return "cross_object", []
-    action = ACTION.search(part)
-    if action:
-        proposed = route.get("route") == "confirm" and CONDITIONAL.search(part[:action.start()])
+    # Only the V4 route binds each denial or proposal to one predicate.
+    # Other candidates retain the frozen first-match behavior.
+    latest=0
+    scoped='v4' in route
+    for action in ACTION.finditer(part):
+        prefix=part[latest:action.start()]
+        latest=action.end()
+        proposed = route.get("route") == "confirm" and CONDITIONAL.search(prefix)
         observed = ("受理" in action.group() and REFUND.search(part)
                     and not re.search(r"(?:我|客服|我们)(?:已|已经|会|将|正在)", part)
                     and any(f["key"] == "refund" and f["value"] == "processing"
                             for f in matching_rows(facts, part, order)))
         denied = re.search(r"(?:并未|未曾|未|没有|尚未|并没有)\s*$|\b(?:haven['’]t|have not|did not)\s*$",
-                           part[:action.start()], re.I)
+                           prefix, re.I)
+        if scoped:
+            denied = not action[0].startswith(('已','正在')) and (denied or re.search(
+                r'(?<![不没未得能])不(?:会|再|会再|代表|等于)?\s*$',prefix))
         if not (proposed or observed or denied):
             return "unbacked_action", []
+        if not scoped:
+            break
     if any(f["value"].startswith("appointment_") for f in facts) and re.search(
             r"(?:所以|因此|这就是为什么).{0,16}(?:没人知道|无人知晓|店里不知道)|"
             r"\b(?:which is why|that explains why).{0,45}(?:staff|nobody|no one)", part, re.I):

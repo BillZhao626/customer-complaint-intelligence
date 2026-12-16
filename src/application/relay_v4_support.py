@@ -88,7 +88,7 @@ def limit_only(d,clause,limits):
 
 def claimed_purchase(d,clause):
     """A known short set accepted when bought is a signal with no demand for service."""
-    if d.role not in ('context','observation') or d.topic!='missing_part' or d.tone!='neutral' or d.prior:
+    if d.role not in ('context','observation') or d.tone!='neutral' or d.prior:
         return False
     text=clause['quote']
     if re.search(r'不接受|没同意|未同意|假如|如果|他说|她说|朋友|[?“”？]|\b(?:if|unless|friend|disagree|unacceptable)\b',text,re.I):
@@ -149,6 +149,161 @@ def payment_links(items,spans,previous,lines,excluded):
     return payments,contexts
 
 
+def past_question(d,clause,items):
+    """A past question embedded in a service incident can have a different addressee.
+
+    Only demote a literal complement of a past request to that third party.
+    A renewed request or ambiguous question stays answerable.
+    """
+    if (d.role!='question' or d.subject!='product' or d.change!='none' or d.prior or
+            not d.words or clause['quote'].count(d.words)!=1):
+        return
+    text=clause['quote']
+    staff=[p for p in items if p.clause==d.clause and p.role=='complaint' and p.subject in ('support','store')
+           and p.words and text.count(p.words)==1 and p.words not in d.words]
+    if len(staff)!=1 or re.search(r'[？?]|请问|请你|麻烦|现在|再问|还想|\b(?:now|again|you|please)\b',text,re.I):
+        return
+    lead,_,tail=text.partition(d.words)
+    if staff[0].words not in tail:
+        return
+    if re.search(r'(?:昨天|上次|当时|之前|前天|那天).*(?:店|客服|柜台|员工|店员|师傅)(?:那边|那里)?问(?:了|过)?$'
+                 r'|\b(?:I|we) asked (?:at )?(?:the )?(?:store|staff|clerk|assistant|agent|support|counter)\s*$',lead,re.I):
+        return staff[0]
+
+
+def order_reports(items,spans,order,excluded,turn):
+    """Join a split observation, objection and explicit order read. No new read or authority.
+
+    Options disambiguate quoted values, never prove what was ordered or sent.
+    Require the same single order line and the customer's own account on both sides.
+    """
+    from src.application import relay_v4_grounding as g, relay_v4_scope as scope
+    result={}
+    for q in items:
+        if q.role!='question' or q.read!='ordered' or not q.sku or q.target:
+            continue
+        peers=sorted([p for p in items if p.sku==q.sku],key=lambda p:p.clause)
+        if len(peers)!=3 or peers[-1] is not q:
+            continue
+        actual,expected,_=peers
+        if (actual.role not in ('observation','context') or expected.role!='context'
+                or actual.tone!='neutral'
+                or expected.tone!='negative' or not expected.feeling.strip()
+                or not actual.clause<expected.clause<q.clause or q.clause-actual.clause!=2
+                or any(p.prior or p.change!='none' or p.subject!='product' or spans[p.clause]['turn']!=turn
+                       for p in peers)):
+            continue
+        lines=[l for l in (order or {}).get('line_items',()) if l['sku']==q.sku]
+        if len(lines)!=1 or lines[0]['line_id'] in excluded:
+            continue
+        options=order.get('line_services',{}).get(lines[0]['line_id'],{}).get('availability_records',())
+        def values(s):
+            return {r['variant'] for r in options if r['variant'] and
+                    re.search(r'(?<![a-zA-Z0-9.])'+re.escape(r['variant'])+r'(?![a-zA-Z0-9]|\.\d)',s)}
+        a,b=(spans[p.clause]['quote'] for p in peers[:2])
+        if (not actual.words or actual.words not in a or not expected.words or expected.words not in b
+                or expected.feeling not in b or not g.FEELING.search(expected.feeling)
+                or not (g.DELIVERED.search(a) or re.search(r'\b(?:reads?|says?)\b|写[的着]|显示',a,re.I))
+                or not re.search(r'\b(?:I|we) (?:ordered|chose|picked|selected|bought)\b|我.{0,6}(?:选|下单|买|订)',b,re.I)
+                or re.search(r"\b(?:if|unless|not|never|friend|their|his|her|accept\w*|didn['’]t)\b|"
+                             r'假如|如果|要是|朋友|他[的说]|她[的说]|接受|没[有选买]|不[是生]|[“”"]',a+b,re.I)
+                or scope.acceptance(items,spans,turn,spans[actual.clause])):
+            continue
+        left,right=values(actual.words),values(expected.words)
+        if len(left)==len(right)==1 and left!=right and values(a)==left and values(b)==right:
+            result[id(actual)]=expected
+    return result
+
+
+def verify_order(d,clause,items,spans,field):
+    """A discrepancy is about the order line. A delivery problem by itself requests no order comparison."""
+    from src.application.relay_v4_grounding import DELIVERED
+    from src.application.relay_v4_context import DISCREPANCY
+    if field=='ordered':
+        return d.subject=='shipping' or bool(DELIVERED.search(clause['quote']))
+    if field!='none' or not DELIVERED.search(clause['quote']):
+        return False
+    # An unrelated delivery complaint and a later purchase question are two tasks.
+    if not re.search(r'订[了的]|买[了的]|下单|订单|\b(?:ordered|bought|purchased)\b',clause['quote'],re.I):
+        return False
+    return any(q.role=='question' and q.sku==d.sku and q.clause==d.clause+1
+               and (q.read=='ordered' or q.read=='spec' and DISCREPANCY.search(spans[q.clause]['quote']))
+               for q in items)
+
+
+def packing_report(d,clause,field):
+    """A symptom category alone grants neither a packing lookup nor a control."""
+    from src.application.relay_v4_bindings import surface_incident
+    from src.application.relay_v4_grounding import ATTRIBUTE
+    quote=clause['quote']
+    claim=d.words if d.words and d.words in quote else quote
+    if surface_incident(claim) or re.search(
+            r'没有缺|不缺|不少|\b(?:nothing|not|no \w+ (?:is|was)) missing\b',quote,re.I):
+        return False
+    # Missing attributes describe performance, not evidence of missing physical parts.
+    absent=re.search(r'\b(?:no|without) ([\w -]+)',claim,re.I)
+    if absent and ATTRIBUTE.fullmatch(absent[1].strip()):
+        return False
+    if re.search(r'缺[少了]|少了|没(?:有)?装|\bmissing\b',claim,re.I):
+        return True
+    if absent:
+        return field=='contents' or (claim==absent[0] and d.words and quote.count(d.words)==1)
+    return field=='contents' and bool(d.words and d.words in quote)
+
+
+def listed_components(line):
+    """A report alone warrants a supporting catalog read only for an actual set listing.
+    A separate customer question always keeps its own read, even for an empty catalog.
+    """
+    from src.application.relay_v4_grounding import PART_OF_SET
+    desc=(line or {}).get('description','')
+    catalog=re.sub(r'[^，。；,;.]*(?:说明|手册|说明书|instructions?|manual)[^，。；,;.]*','',desc,flags=re.I)
+    return bool(PART_OF_SET.search(catalog))
+
+
+def store_intro(d,clause,items,spans,text):
+    """A location given as the topic of a complaint can qualify the immediately following event."""
+    if d.role!='complaint' or d.subject!='store' or d.prior or d.change!='none':
+        return
+    from src.application.relay_complaint_management import branch_for,SOURCES,LOCATION_TERMS
+    previous=neighbor(clause,spans)
+    if not previous or any(re.search(p,clause['quote'],re.I) for p in LOCATION_TERMS.values()):
+        return
+    lead=previous['quote']
+    if not any(x.role=='context' and x.subject=='store' and spans[x.clause]==previous for x in items):
+        return
+    if not re.search(r'\bcomplain(?:t|ing)?\b|投诉',lead,re.I) or re.search(
+            r'\b(?:not|if|never|said|rather|instead|might|previously)\b|并非|不是|不想|不要|如果|别|以前|[?？“”"]',lead,re.I):
+        return
+    if not branch_for(dict(source=SOURCES['store'],name='',evidence=[lead])):
+        return
+    return dict(turn=clause['turn'],start=previous['start'],end=clause['end'],
+                quote=text[previous['start']:clause['end']])
+
+
+def shared_quantity(premise,shortage):
+    """The unit of the missing amount must be present in the actual count."""
+    match=re.fullmatch(r"\s*(?:one|two|three|\d+)\s+([a-z]+) (?:is|are|was|were) missing[.! ]*",shortage,re.I)
+    if not match:
+        return False
+    unit=re.escape(match[1].lower().removesuffix('s'))
+    return bool(re.search(r'\b(?:one|two|three|\d+) '+unit+r's?\b',premise,re.I))
+
+
+def question_purpose(d,clause,items,spans):
+    """An expressed reason for asking is linked only to a unique, explicit request for the same read."""
+    if (d.role!='question' or not d.sku or d.read=='none' or d.prior or d.change!='none'
+            or d.feeling or d.tone!='neutral' or not re.match(
+                r'^\s*(?:I|We) (?:need|have|want) to (?:plan|budget|prepare|save)\b|^\s*我(?:们)?(?:得|需要|想|要)(?:计划|做预算|安排|准备)',clause['quote'],re.I)
+            or re.search(r'[?？,，;；]|\b(?:how|what|when|check|whether|which|tell|confirm|and)\b|多少|多久|哪|是否|能否',clause['quote'],re.I)):
+        return
+    later=[x for x in items if x.role=='question' and x.subject==d.subject and x.read==d.read
+           and x.sku==d.sku and x.clause==d.clause+1 and spans[x.clause]['turn']==clause['turn']
+           and re.search(r'[?？]',spans[x.clause]['quote'])]
+    if len(later)==1:
+        return later[0]
+
+
 def observation_link(d,clause,items,spans,single_line):
     """A premise is retained against the question or incident it supports."""
     if (d.role!='observation' or d.subject!='product' or d.tone!='neutral' or d.prior or
@@ -158,14 +313,15 @@ def observation_link(d,clause,items,spans,single_line):
     if re.search(r'接受|同意|不投诉|无所谓|没关系|另外|而且|同时|不对|错发|寄错|发错|'
                  r'\b(?:accept\w*|agreed|another|also|different|other|ordered|wrong|instead|supposed|damaged|delivered)\b',text,re.I):
         return
-    if d.topic=='missing_part' and re.search(
+    if re.search(
             r'\b(?:only|just) (?:the )?(?:one|two|\d+)\b|只(?:收到|有|剩|找到)(?:了)?[一两二\d]',text,re.I):
-        owners=[p for p in items if p.role=='complaint' and p.subject=='product' and p.topic==d.topic
+        owners=[p for p in items if p.role=='complaint' and p.subject=='product'
                 and p.clause==d.clause+1 and spans[p.clause]['turn']==clause['turn']
-                and (single_line or d.sku==p.sku) and re.fullmatch(
+                and (not p.sku or not d.sku or d.sku==p.sku)
+                and (shared_quantity(text,spans[p.clause]['quote']) or re.fullmatch(
                     r"\s*(?:(?:one|two|it|the other|one of them)(?:['’]s| is| are| was)? missing|"
-                    r"(?:还有|好像|就|也|所以)?(?:缺|少)了?[一二两\d][个只颗条件副双对枚片套])[.!。！ ]*",spans[p.clause]['quote'],re.I)]
-    elif d.topic=='other' and d.read in ('none','ordered','spec') and re.search(
+                    r"(?:还有|好像|就|也|所以)?(?:缺|少)了?[一二两\d][个只颗条件副双对枚片套])[.!。！ ]*",spans[p.clause]['quote'],re.I))]
+    elif re.search(
             r'\b(?:label|sticker|tag|writing|marking)\b|标[签牌]|贴纸',text,re.I):
         owners=[p for p in items if p.role=='question' and p.read=='ordered' and p.subject=='product'
                 and (single_line or p.sku==d.sku) and 0<p.clause-d.clause<=2

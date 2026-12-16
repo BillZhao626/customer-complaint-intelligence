@@ -138,11 +138,18 @@ def event_projection(case, order, row):
     link = row["event"]
     change = link["change_span"]
     spans = link["mentions"]
-    for span in spans + ([change] if change else []):
+    prior=link.get("previous_report") if link.get("replaces") and row["source"]==SOURCES["store"] else None
+    for span in spans + ([change] if change else []) + ([prior] if prior else []):
         t, start, end = span["turn"], span["start"], span["end"]
         if not (0 < t <= len(case["texts"]) and 0 <= start < end <= len(case["texts"][t-1])
                 and case["texts"][t-1][start:end] == span["quote"]):
             raise ValueError("Unlinked event evidence")
+    if prior:
+        if prior["turn"]>=row["turn"]:
+            raise ValueError("Previous report must precede the correction")
+        # Location comes from the current predicate. Include the earlier incident
+        # as supporting evidence without counting another contact or changing the site.
+        row["evidence"]=list(dict.fromkeys([*row["evidence"],prior["quote"]]))
     lines = (order or {}).get("line_items", [])
     item = lines[0] if len(lines) == 1 and row["source"] == SOURCES["product"] and not row["line_id"] else None
     if item:

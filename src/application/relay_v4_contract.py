@@ -3,6 +3,7 @@
 The request holds both the purchased line and the option being asked about.
 Text produced by the writer is never used to decide what was looked up.
 """
+import re
 from dataclasses import dataclass
 from src.domain.contracts import digest
 from src.application.relay_claim_verification import ABSENCE
@@ -178,20 +179,49 @@ def policy_group(state, facts, reads):
             or any(c['action'] != 'pause' for c in state['choices'])
             or any(s not in [c['evidence'] for c in state['choices']] for s in state['limits'])):
         return
-    by_uid = {r['concern_id']: r for r in reads}
+    if not operations.simple_comparison(state['texts'][-1]):
+        return
+    return period_proof(tasks, facts, reads)
+
+
+def period_proof(tasks,facts,reads,order=None):
+    """Validate the two amounts independently of the renderer and claimed answer."""
+    tasks=[t for t in tasks if t.get('field') in operations.ACTIONS]
+    if len(tasks)!=2 or {t['field'] for t in tasks}!=set(operations.ACTIONS):
+        return
+    sources=[r for r in reads if r.get('property') in operations.ACTIONS]
+    if len(sources)!=2 or any(not r.get('concern_id') for r in sources):
+        return
+    by_uid = {r['concern_id']: r for r in sources}
     anchors, values, proofs = set(), {}, []
     for task in tasks:
-        read = by_uid.get(task['task'])
+        read = by_uid.get(task.get('task'))
         w = task.get('window')
         if (not read or not w or task['kind'] != 'inquiry' or task['change'] != 'none'
                 or task['target'] or task.get('customer_material') or task.get('condition_check')
-                or task.get('update') or task.get('title') or w.get('month_end') or w.get('basis') != 'delivery'
+                or task.get('update') or task.get('title') or w.get('month_end')
                 or read['state'] != 'FOUND' or read['facts'] != task['facts'] or len(task['facts']) != 1
                 or read['property'] != task['field'] or read['property'] != w['action']):
             return
         idx, = read['facts']
+        if type(idx) is not int or not 0 <= idx < len(facts):
+            return
         f = facts[idx]
-        if (f.get('tool') != 'check_policy' or f.get('value') != 'within_window'
+        # When validating an old draft, the authorized order can supply missing
+        # timing metadata. Never relax the direct-render proof or overwrite a mismatch.
+        if order:
+            lid=read['line']
+            rule=((order.get('line_services') or {}).get(lid) or {}).get('policy') or {}
+            if (f.get('order_id')!=order.get('id') or not rule or f.get('policy_id')!=rule.get('id')
+                    or not any(l['line_id']==lid and l['sku']==read.get('sku') for l in order['line_items'])
+                    or rule.get(task['field']+'_days')!=w.get('days')):
+                return
+            if 'basis' not in w and 'window_basis' not in f and 'policy_days' not in f and w.get('statement')==f.get('text'):
+                from src.application.relay_v4_context import delivery_basis
+                f=dict(f)
+                delivery_basis(f,rule,task['field'])
+                w=dict(w,basis=f.get('window_basis'))
+        if (w.get('basis')!='delivery' or f.get('tool') != 'check_policy' or f.get('value') != 'within_window'
                 or f.get('policy_action') != w['action'] or f.get('window_basis') != 'delivery'
                 or f.get('policy_days') != w['days'] or type(w['days']) is not int or w['days'] <= 0
                 or read['line'] != f.get('line_id')):
@@ -200,8 +230,6 @@ def policy_group(state, facts, reads):
         values[w['action']] = w['days']
         proofs.append(dict(id=task['id'], task=task['task'], index=idx, sha=digest(f)))
     if len(anchors) != 1 or not all(next(iter(anchors))) or len(by_uid) != len(tasks):
-        return
-    if not operations.simple_comparison(state['texts'][-1]):
         return
     return dict(kind='review_periods', days=values, proof=proofs, anchor=list(next(iter(anchors))))
 
@@ -249,7 +277,13 @@ def answer_field(task, route, facts, order, locale):
                 return f'我这边无法查询 {target} 码的{key}。您可以请店员帮忙实测一下。'
             key = name if name and name.isascii() else 'requested'
             return f'I can’t access the {key} measurement for size {target}. You could ask the shop to measure it for you.'
-        return
+        state=route.get('v4') or {}
+        if (read.get('attribute')!='chest_cm' or not read.get('record_sha')
+                or not scalar_request(state,route,facts)
+                or re.search(r'\d|比较|相比|比.{1,8}[大小]|合身|适合|能穿|合适|换成|'
+                             r'\b(?:fit|suit|tighter|looser|more|less|than|between|in inches)\b',
+                             state['texts'][0],re.I)):
+            return
     if task['state'] != 'FOUND' or len(task['facts']) != 1:
         return
     idx, = task['facts']
@@ -262,9 +296,20 @@ def answer_field(task, route, facts, order, locale):
     base, option = values.get('ordered_price_cents'), values.get('target_price_cents')
     options = order.get('line_services', {}).get(line['line_id'], {}).get('availability_records', [])
     refs = record.get('record_ids', [])
-    if (not request.accepts(record) or scope.get('state') != 'SUPPORTED'
-            or record.get('ordered_variant') != line.get('variant') or not line.get('variant')
-            or not record.get('sku') or [v['sku'] for v in options if v['variant'] == target] != [record['sku']]
+    if (not request.accepts(record) or record.get('ordered_variant') != line.get('variant') or not line.get('variant')
+            or not record.get('sku') or [v['sku'] for v in options if v['variant'] == target] != [record['sku']]):
+        return
+    if field=='dimensions':
+        if (record.get('tool')!='get_garment_measurements' or refs!=[record['sku']]
+                or type(record.get('chest_cm')) is not int or record['chest_cm']<=0
+                or read['record_sha']!=digest(record)):
+            return
+        from src.application.relay_exchange import garment_measurement
+        verified=garment_measurement(order,line,target,dict(target_sku=record['sku'],chest_cm=record['chest_cm']))
+        if all(verified[k]==record.get(k) for k in ('text','text_en')):
+            return verified['text'] if locale=='zh' else verified['text_en']
+        return
+    if (scope.get('state') != 'SUPPORTED'
             or refs != scope.get('refs') or len(refs) != 3 or refs[1:] != [line['sku'], record['sku']]
             or type(base) is not int or type(option) is not int or min(base, option) < 0
             or base != line.get('price_cents') or values.get('same_item_price') is not (option == base)):
@@ -274,16 +319,94 @@ def answer_field(task, route, facts, order, locale):
         return zh if locale == 'zh' else en
 
 
-def comparison_only(route, facts, locale, order):
+def scalar_request(state,route,facts):
+    return (len(state.get('tasks') or [])==1 and len(facts)==1 and not state.get('actions')
+            and not state.get('limits') and not state.get('choices') and not state.get('changed')
+            and state.get('turn')==1 and len(state.get('texts') or [])==1
+            and route.get('route')=='direct' and not route.get('intent')
+            and not (route.get('service_plan') or {}).get('active_action_copy'))
+
+
+def single_option(route, facts, locale, order, fields=('price','dimensions')):
     state = route.get('v4') or {}
-    tasks = state.get('tasks') or []
-    if (len(tasks) != 1 or tasks[0].get('field') != 'price' or len(facts) != 1 or state.get('actions')
-            or state.get('limits') or state.get('choices') or state.get('changed') or state.get('turn') != 1
-            or route.get('route') != 'direct' or route.get('intent')
-            or (route.get('service_plan') or {}).get('active_action_copy')):
+    if not scalar_request(state,route,facts):
         return
-    if answer := answer_field(tasks[0], route, facts, order, locale):
-        return f"[{tasks[0]['id']}] {answer}"
+    task, = state['tasks']
+    if (task.get('field') in fields and task.get('state')=='FOUND'
+            and (answer:=answer_field(task,route,facts,order,locale))):
+        return f"[{task['id']}] {answer}"
+
+
+def comparison_only(route, facts, locale, order):
+    return single_option(route,facts,locale,order,('price',))
+
+
+# Display an ordered scalar only for a matching dimension, never infer a
+# physical descriptor (e.g. shape, height, fit) from the customer's preference.
+VARIANT_DIMENSIONS=(
+    (re.compile(r'\b(?:capacity|volume)\b|容量|容积',re.I),re.compile(r'\d+(?:\.\d+)?\s*(?:ml|cl|l|毫升|升)',re.I)),
+    (re.compile(r'\b(?:thickness|how thick)\b|多厚|厚度',re.I),re.compile(r'\d+(?:\.\d+)?\s*(?:mm|毫米)',re.I)),
+)
+
+
+def purchased_quantity(state,reads,facts):
+    """A purchased amount is an observation about one order line, never a fit decision."""
+    tasks=state['tasks']
+    if (len(tasks)!=1 or len(reads)!=1 or state['actions'] or state.get('choices')
+            or not state.get('texts') or state.get('changed') or not facts):
+        return
+    task,read=tasks[0],reads[0]
+    if (task['kind']!='inquiry' or task['field'] not in ('spec','ordered','dimensions')
+            or task.get('change')!='none' or task.get('target') or task.get('title')
+            or task.get('reason') or task.get('qualifiers') or task.get('detail')
+            or task['task']!=read.get('concern_id') or read.get('property')!=task['field']
+            or task['state'] not in ('FOUND','RECORD_READ') or read.get('state')!=task['state']
+            or task['facts']!=read['facts'] or set(task['facts'])!=set(range(len(facts)))):
+        return
+    evidence=[i for i,f in enumerate(facts) if f.get('tool')=='get_order']
+    if len(evidence)!=1 or any(f.get('tool') not in ('get_order','get_product') for f in facts):
+        return
+    record=facts[evidence[0]]
+    sku=read.get('sku')
+    value=record.get('ordered_variant')
+    if (not sku or not value or record.get('sku')!=sku or not read.get('line')
+            or not record.get('order_id') or record.get('value')!='verified'
+            or any(f.get('order_id')!=record['order_id'] or f.get('line_id')!=read['line'] for f in facts)):
+        return
+    # Only verbatim customer preferences may coexist with this simple read.
+    if any(s not in state.get('product_preferences',()) for s in state.get('limits',())):
+        return
+    q=read['question']
+    text=state['texts'][-1]
+    if (q not in text or not any(p.search(q) and u.fullmatch(value) for p,u in VARIANT_DIMENSIONS)
+            or not re.search(r'多少|多大|多厚|几|什么|哪|\b(?:what|which|how)\b',text,re.I)
+            or len(re.findall('[？?]',text))!=1 or re.search(
+                r'\d|单位|换算|比较|适合|是否|或者|如果|能否|多少升|英寸|比.{0,6}[厚薄大小]|'
+                r'\b(?:and|but|or|if|inches|convert|fit|suitable|bigger|than|instead|confirm whether|in (?:milli)?lit\w+)\b',text,re.I)):
+        return
+    return dict(kind='purchased_quantity',anchor=[record['order_id'],read['line'],sku],
+                value=value,sha=digest(record),task=task['task'],id=task['id'])
+
+
+def quantity_reply(route,facts,locale,order):
+    state=route.get('v4') or {}
+    proof=state.get('purchased_quantity')
+    if (not proof or not order or route.get('route')!='direct' or route.get('intent')
+            or (route.get('service_plan') or {}).get('active_action_copy')
+            or proof!=purchased_quantity(state,route['question_reads'],facts)):
+        return
+    oid,lid,sku=proof['anchor']
+    value=proof['value']
+    matches=[l for l in order['line_items'] if l['line_id']==lid]
+    if (oid!=order.get('id') or oid!=route.get('bound_order') or len(matches)!=1
+            or matches[0]['sku']!=sku or matches[0]['variant']!=value):
+        return
+    from src.application.relay_service import PRODUCT_EN
+    line=matches[0]
+    name=line.get('name') if locale=='zh' else PRODUCT_EN.get(line.get('product_id'))
+    msg=(f"您订的{name or '这件商品'}是 {value}。" if locale=='zh' else
+         f"The {name or 'item'} on your order is the {value} version.")
+    return f"[{proof['id']}] "+msg
 
 
 def planned_reply(route, facts, locale, order):
@@ -346,6 +469,27 @@ def response_units(state, facts, route):
         if (t.get('replaces') or t.get('change') != 'none' or t.get('update') or t.get('customer_material')
                 or t.get('condition_check') or t.get('authority') or t.get('reason')):
             return
+        # The proof can answer a read even when the customer also objects.
+        # An evidentiary boundary on an unasked field is not a missing answer.
+        if (t.get('field') == 'ordered' and t.get('state') == 'FOUND'
+                and t.get('purchase_check') and t.get('parcel') == 'NOT_QUERIED'):
+            indices = t.get('facts', [])
+            if len(indices) != 1 or type(indices[0]) is not int or not 0 <= indices[0] < len(facts):
+                return
+            record = facts[indices[0]]
+            scope = record.get('evidence_scope', {})
+            items = scope.get('fields', {}).get('items', [])
+            if (not record.get('order_id') or record.get('order_id') != route.get('bound_order')
+                    or record.get('tool') != 'get_order' or scope.get('state') != 'SUPPORTED'
+                    or scope.get('limits', {}).get('actual_parcel_contents') != 'NOT_QUERIED'
+                    or len(items) != 1 or not record.get('ordered_variant')
+                    or items[0].get('variant') != record['ordered_variant']
+                    or any(not record.get(k) or items[0].get(k) != record[k] for k in ('line_id','sku'))):
+                return
+            used.update(indices)
+            units.append(dict(ids=[t['id']], purpose='answer from purchase', facts=list(indices)))
+            previous = None
+            continue
         if t['kind'] != 'inquiry':
             if t.get('facts') or t.get('state') != 'NOT_QUERIED':
                 return
@@ -378,7 +522,7 @@ def shared_reply(state):
     if not state.get('response_units'):
         return False
     reads = [task for task in state['tasks'] if task.get('facts')]
-    return len(reads) > 1 or any(task.get('detail') for task in reads)
+    return len(reads) > 1 or any(task.get('detail') or task.get('parcel') for task in reads)
 
 
 def writer_units(state, records):
@@ -389,6 +533,9 @@ def writer_units(state, records):
         for i in unit['ids']:
             task = by_id[i]
             item = {k:v for k,v in task.items() if k not in ('task','id','facts','change','replaces','scope')}
+            if unit['purpose']=='answer from purchase':
+                item = {k:v for k,v in item.items() if k not in ('parcel','original','response')}
+                item['scope'] = 'purchase only, no verification of delivery'
             detail = item.pop('detail', None)
             if detail:
                 item['requested_attribute'] = detail['attribute']
@@ -397,6 +544,9 @@ def writer_units(state, records):
             needs.append(item)
         part = dict(mark='['+','.join(map(str,unit['ids']))+']', purpose=unit['purpose'], requests=needs,
                     evidence=[records[str(j)] for j in unit['facts']])
+        if unit['purpose']=='answer from purchase':
+            part['evidence'] = [{k:v for k,v in row.items() if k in ('line_id','ordered_variant','units')}
+                                for row in part['evidence']]
         if checks:
             part.update(purpose='answer and resolve any requested gaps',
                         required_if_unstated=dict(state_the_gap=True, actor='customer', agent_can_contact_staff=False,

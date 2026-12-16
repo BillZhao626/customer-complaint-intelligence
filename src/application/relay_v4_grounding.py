@@ -81,18 +81,43 @@ def same_turn_question(row,prop,span,clause):
     return None
 
 
+def same_report(first,other,quote):
+    """Same clause and same object are necessary but do not prove identity."""
+    from src.application.relay_v4_bindings import surface_incident
+    if other.change!='none' or other.read not in ('none',first.read):
+        return False
+    a,b=first.words.strip(),other.words.strip()
+    if a and b and a!=b and a in quote and b in quote:
+        if (PHYSICAL.search(b) or surface_incident(b)) and not IMPACT.search(b):
+            return False
+        if other.feeling and other.feeling in b and other.tone=='negative':
+            return True
+    return first.topic==other.topic or 'other' in (first.topic,other.topic)
+
+
 def related_incident(d,span,rows,old,source,lid):
     # An external object affected by the incident is a consequence, not another
     # defect of the purchased item. Never merge a new item or an independent symptom.
-    if d.topic=='damage' and source=='product' and lid and IMPACT_EXTERNAL.search(span['quote']):
-        causes=[r for r in rows[old:] if r.kind=='complaint' and r.event['line_id']==lid
-                and r.source==source and r.state=='current' and r.topic in ('missing_part','damage','leak')]
-        if len(causes)==1:
-            return causes[0]
-    prior=next((r for r in reversed(rows[old:]) if r.kind=='complaint' and r.source==source
-                and r.event['line_id']==lid and r.state=='current' and r.topic in (d.topic,'other')),None)
-    if prior and (d.prior>old or IMPACT.search(span['quote'])):
-        return prior
+    peers=[r for r in rows[old:] if r.kind=='complaint' and r.source==source
+           and r.event['line_id']==lid and r.state=='current']
+    impact=IMPACT_EXTERNAL.search(span['quote'])
+    if impact and source=='product' and lid and d.read=='none':
+        if len(peers)==1 and not PHYSICAL.search(span['quote'][impact.end():]):
+            return peers[0]
+        return None
+    if d.role!='complaint':
+        return None
+    # A numbered continuation must refer to a unique issue on the same object.
+    # An uncertain symptom label is insufficient to split a statement of impact.
+    if old<d.prior<=len(rows) and rows[d.prior-1] in peers and d.read=='none':
+        prior=rows[d.prior-1]
+        if (prior.topic==d.topic or 'other' in (prior.topic,d.topic)) and not (
+                d.topic!=prior.topic and PHYSICAL.search(span['quote']) and not IMPACT.search(span['quote'])):
+            return prior
+    if IMPACT.search(span['quote']):
+        candidates=[p for p in peers if p.topic==d.topic or 'other' in (p.topic,d.topic)]
+        if len(candidates)==1:
+            return candidates[0]
     return None
 
 
@@ -211,10 +236,10 @@ def affect_owner(d,items,spans,turn):
         return None
     peers=[x for x in items if x.role=='complaint' and x.subject==d.subject and x.sku==d.sku
            and x.clause!=d.clause and spans[x.clause]['turn']==turn
-           and not affect_statement(x,spans[x.clause]['quote'])]
+           and not affect_statement(x,spans[x.clause]['quote']) and not IMPACT_EXTERNAL.search(spans[x.clause]['quote'])]
     if d.role=='context' or not AFFECT_ONLY.fullmatch(spans[d.clause]['quote']):
         peers=[x for x in peers if abs(x.clause-d.clause)==1]
-    if d.topic!='other' and (len(peers)>1 or not AFFECT_ONLY.fullmatch(spans[d.clause]['quote'])):
+    if d.topic!='other' and len(peers)>1:
         peers=[x for x in peers if x.topic==d.topic]
     if len(peers)==1:
         return peers[0]
@@ -320,6 +345,9 @@ def acknowledge(state,body,locale):
         return ('您只想先了解情况，暂不登记，我明白。' if locale=='zh'
                 else 'I understand you don’t want to open a case now.')
     if missing:
+        if set(missing)=={'email_only','pause'}:
+            return ('您希望先考虑一下，只用邮件沟通，我明白。' if locale=='zh' else
+                    'I understand you’d like a reply by email only while you decide.')
         if 'channel' in missing and 'no_call' in missing:
             if locale=='en' and re.search('prefer',state['texts'][-1],re.I):
                 return 'I understand you’d prefer a written reply instead of a phone call.'
@@ -446,7 +474,7 @@ def restriction_text(current):
 PROOF=re.compile(r'照片|视频|拍了|截[图屏]|拍下|凭证|证据|拍照|图片|录下来')
 REQUIREMENTS=re.compile(r'(?:核实|核查|审核|看|要|交|提供|备|发|补).{0,8}(?:什么|哪些|哪几|啥|哪种|哪样).{0,6}(?:材料|资料|证明|照片|证据)|(?:这些|这点|这份|这张|这段|这样)(?:材料|资料|照片)?.{0,4}够')
 CONSTRUCTION=re.compile(r'材质|成分|比例|制[作成]|用.{0,5}做的|是什么材料|什么材料做|用什么材料')
-DELIVERED=re.compile(r'送[来到错]|发[来错]|收[到的]|实物|标[着签]|包裹|\b(?:deliver\w*|arriv\w*|receiv\w*|handed|driver|courier|label\w*|sticker)\b',re.I)
+DELIVERED=re.compile(r'(?:寄|送|发)[来到错]|收[到的]|实物|标[着签]|包裹|\b(?:deliver\w*|arriv\w*|receiv\w*|handed|driver|courier|label\w*|sticker)\b',re.I)
 
 
 def proof_context(d,clause,texts):
@@ -502,7 +530,33 @@ def next_step(state,text,locale,removed=False):
             'The description alone doesn’t establish the cause. You can ask here what information would help with a review.')
 
 
-def store_change(span,old):
+def predicate(clause,words):
+    """Verified comma-delimited assertion, including its local negation and qualifiers."""
+    text=clause['quote']
+    key=words.strip()
+    if not key or text.count(key)!=1:
+        return
+    for m in re.finditer(r'[^，,；;]+',text):
+        if key in m[0] and m[0]!=text:
+            return dict(turn=clause['turn'],quote=m[0],start=clause['start']+m.start(),
+                        end=clause['start']+m.end())
+
+
+def reported_contrast(clause,words):
+    """A third party's explanation is not the customer's observation, or a diagnosis."""
+    text=clause['quote']
+    owned=predicate(clause,words)
+    if not owned or owned['end']!=clause['end']:
+        return
+    prefix=text[:owned['start']-clause['start']]
+    if (re.search(r'如果|假设|除非|[“”"？?]|\b(if|unless|suppose)\b',text,re.I)
+            or not re.search(r'说|认为|觉得|猜|怀疑|\b(?:says?|said|thinks?|thought|blames?|suspects?)\b',prefix,re.I)
+            or not re.match(r'\s*(?:实际|其实|可是|但是|然而|但我|可我|but\b|yet\b|actually\b|in fact\b)',owned['quote'],re.I)):
+        return
+    return owned
+
+
+def store_change(span,old,words=''):
     """Narrow the current predicate only when a competing location is explicitly cleared."""
     from src.application.relay_complaint_management import LOCATION_TERMS, NEGATED_LOCATION
     text=span['quote']
@@ -517,6 +571,15 @@ def store_change(span,old):
                 r'\s*(?:倒是|那边|这边|其实|并|本来|是|也)*(?:(?:这个名字|那个|这家)?(?:是)?我(?:刚才|之前|先前|上次)?(?:说|记|看|写|听|弄|认|报|搞)错(?:了|的)?|没(?:有)?(?:出)?(?:问题|错|事)|服务很好|无关|没有责任|无误|不涉及)|'
                 r'\s+(?:(?:is|was|were|did)\s+)?(?:fine|innocent|helpful|not involved|nothing wrong|a mistake|the wrong (?:name|location|store))\b',tail,re.I):
             cleared.add(site)
+    local=predicate(span,words)
+    if (local and len(sites)==2 and not DISTINCT.search(text) and not re.search(
+            r'如果|可能|听说|据说|[？?“”"]|\b(?:if|might|maybe|said)\b',text,re.I)
+            and not re.search(r'不是|并非|不在|没去|\b(?:not|never)\b',local['quote'],re.I)):
+        # A denial belongs to the old site, not to the new predicate.
+        for site,m in sites:
+            if (CLEARED.match(text[m.end():]) and not re.search(LOCATION_TERMS[site],local['quote'],re.I)
+                    and re.search(r'的是|发生在|才是|实际是|其实是|\b(?:it was|happened at)\b',local['quote'],re.I)):
+                cleared.add(site)
     kept=[m for site,m in sites if site not in cleared]
     if len(kept)!=1 or not any(re.search(LOCATION_TERMS[k],old,re.I) for k in cleared):
         return span
@@ -572,13 +635,8 @@ ATTRIBUTE=re.compile(r'(?:[\u3400-\u9fff]{0,6}(?:度数|色温|亮度|功率|流
                      r'(?:\w+ ){0,2}(?:weight|temperature|lumens|voltage|wattage|runtime|power|brightness|capacity|frequency|resolution|speed|rating|noise|lifespan|thickness|volume|dimensions|material|composition))',re.I)
 
 
-def atomic_items(items,spans,*,single_line=False):
-    from src.application.relay_v4_operations import policy_reads
+def atomic_items(items,spans):
     for d in items:
-        if single_line and (axes:=policy_reads(d,items,spans[d.clause]['quote'])):
-            for action in axes:
-                yield d.model_copy(update=dict(read=action,prior=0,words=spans[d.clause]['quote'].strip()))
-            continue
         if d.role=='question' and not d.prior and d.read in ('spec','dimensions','material') and d.words:
             words=d.words.strip()
             tokens=re.split(r'(?:和|以及|、|与|\s+and\s+)',words,flags=re.I)
@@ -612,7 +670,7 @@ SEEK_RESOURCE=re.compile(r"\b(?:please|need|want|would like|tell|send|replace|li
 # explicitly cleared in the same update. Different visits can both go wrong.
 CLEARED=re.compile(r'^\s*(?:was|is|were|are)(?: (?:yesterday|last (?:week|time|month)|earlier|before)(?: and (?:it|they|that) (?:was|were))?)? '
                    r'(?:perfectly |absolutely |completely )?(?:fine|not involved|not at fault|without problems?)\b|'
-                   r'^\s*(?:那边|那里|之前|当时|那次|这边|其实|服务|并)*(?:没(?:有)?(?:出)?问题|没事|无关|没有责任|没出错)',re.I)
+                   r'^\s*(?:那边|那里|之前|当时|那次|这边|其实|服务|并)*(?:没(?:有)?(?:出)?问题|没事|无关|没有责任|没出错|没(?:有)?(?:发生|遇到|出)?过?(?:这|那|此|这种|这样的|类似)(?:回|件|种|档子)?事)',re.I)
 DISTINCT=re.compile(r'\b(?:also|too|again|another|both|either|but|except|until|this time|today|different issue)\b|也遇到|另一次|这次又|还有|除了|但|除非',re.I)
 
 
@@ -625,7 +683,7 @@ def revised_store(d,items,spans,prior):
     if len(candidates)!=1:
         return
     index,old=candidates[0]
-    if d.prior not in (0,index) or d.topic!=old.topic:
+    if d.prior not in (0,index):
         return
     from src.application.relay_complaint_management import LOCATION_TERMS
     def sites(quote):

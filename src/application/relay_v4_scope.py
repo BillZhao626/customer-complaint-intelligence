@@ -17,7 +17,11 @@ def no_speculation(text):
 
 # Retain verbatim constraints independently from the selected issues and writer retries.
 # An opt-out reports the customer's preference, never a completed transaction.
+# Use the same read-only preferences in titles and message bodies.
+EMAIL_ONLY=r"(?:please )?(?:(?:reply|respond|answer|contact me) (?:by|via) e-?mail only|only (?:reply|respond|answer|contact me) (?:by|via) e-?mail|e-?mail only)|(?:请)?只(?:用|通过|以)邮件(?:回复|答复|联系)"
+DELIBERATE=re.compile(r"\s*(?:i|we)(?:['’]d| would| want| need| prefer| have)(?: like)? to (?:think (?:about (?:it|this)|(?:it |this )?over)|decide|consider (?:it|this|my options|our options))(?: first| before (?:applying|filing|deciding|submitting|making a decision))?[. !]*",re.I)
 CHOICE={
+    'email_only':EMAIL_ONLY,
     'information':r"(?:(?:for now|right now|at (?:this|the) (?:point|moment|stage)),? )?(?:(?:i['’]m|we['’]re|i am|we are) (?:just|only) (?:asking|looking|checking)(?: for (?:some )?(?:information|details|advice))?|(?:just |only )?(?:information|advice|details) only|just (?:information|advice|details))(?: at this (?:point|stage)| right now| for now| please|,? thanks)?(?=[.! ]*$)|(?:现在|这次|暂时|目前|先)*(?:我|我们)?(?:只是|只想|就想|就|只)(?:先|再)?(?:咨询|了解|问问|问一下)(?:一下|下|情况|而已|就好|就行|哈)*(?=[。！ ]*$)",
     'defer_purchase':r"(?:我|我们)?(?:还|现在|目前|暂时|眼下)?(?:不|没|没有)(?:打算|计划|准备|想|考虑)(?:现在|目前|暂时|马上|立刻|再|另外|另|重新|自己|单独)*(?:购买|买|订购|下单)|(?:i|we)(?:['’]m|['’]re| am| are) not (?:planning|looking|going) to (?:order|buy|purchase)(?: any| another| replacements?| more| extras?| now| yet| for now| right now| at present)*",
     'defer_exchange':r"(?:我|请)?(?:暂时|先|现在)?(?:不要|别|不用|不必|无需)(?:给我|为我|帮我|替我)?(?:直接|马上|擅自|现在|当场)(?:为我|给我|替我|帮我)?(?:办理|安排)?(?:换货|换码|更换|换)(?:了|哈|吧)?|(?:please )?(?:do not|don['’]t) (?:go ahead and )?(?:exchange|swap|replace)(?: it| this| that| them)? (?:directly|yet|for now|right away)",
@@ -29,12 +33,13 @@ CHOICE={
     'channel':r"(?:a |one )?(?:written|email) (?:reply|response|answer) only(?:,? please)?|(?:我|我们|这次|这边|本次)?(?:这次|请|希望|要求|只要|只需|用|只用|只|给我|在这里|在这|在此|通过)*(?:书面|文字|邮件)(?:答复|回复|联系|沟通)(?:就好|就行|即可|就可以)?|(?:i|we)(?:['’]d| would) (?:prefer|like)(?: to)? (?:keep (?:this|it) )?(?:in writing|a written (?:reply|response|answer)|(?:a |an )?(?:reply|response|answer) in writing)|(?:please )?(?:reply|respond|answer) (?:here|in writing|in this (?:thread|chat)) only|(?:please )?only (?:reply|respond|answer) (?:here|in writing)|只(?:要|用|能|需)?(?:在这里|在这|用文字|书面|文字)(?:回|答)",
     'no_pickup':r"(?:请|我|先)?(?:不需要|不想|不要|不必|不用|别|无需)(?:再|给我|帮我|替我|安排|叫)*(?:上门)?(?:取件|揽收|取货)|(?:please )?(?:no|do not|don['’]t|no need to) (?:arrange |book |request |schedule )?(?:a |any )?(?:pickup|collection)",
     'no_case':r"(?:请|麻烦|目前|先|暂时)?(?:别|不必|不想|不要|不用|无需|不需要)(?:再|另|帮我|替我|为我|给我|先|直接)*(?:开单|开工单|立案|登记投诉|开投诉单)|(?:please )?(?:do not|don['’]t|no need to) (?:open|create|file|raise|start) (?:a |an |any )?(?:case|ticket|claim)",
-    'pause':r"(?:please )?(?:do not|don['’]t|no need to) (?:open|create|file|raise|start) (?:a |an |any )?(?:case|ticket|claim)|(?:暂时|现在|目前|先)?(?:我|我们)?(?:先|暂时)?(?:不|别|不想|不打算|不要|不用)(?:再|提|提起|走|办|申请|安排|发起|进行|做|给我|帮我|替我)*(?:售后|登记|提交|处理|操作|申请|办理|办|开单)|(?:i|we)(?:['’]m|['’]re| am| are) not (?:asking|requesting) (?:you |anyone )?(?:to )?(?:arrange|do|start|open|set up|file|send|process)(?: (?:that|it|anything|one|this|a case))?|(?:please )?no (?:action|steps|arrangements|requests?)(?: for now| yet| at this (?:point|stage))?|(?:目前|暂时|现在|先)?(?:两项|两个|这两种|这两项|哪一个|哪种|两种)?(?:暂时|先|目前)?(?:都|均)(?:暂时|先)?(?:不用|别|不要|不必|不)(?:处理|申请|办理|办|操作|提交)|(?:please )?(?:no need to|don['’]t|do not) (?:set (?:it|anything) up|start anything|arrange anything|do anything)|(?:please )?leave (?:it|the order|my order) (?:alone|as (?:it is|is)|unchanged)|(?:请|我)?(?:暂时|目前|现在|先)?(?:别|不用|不必|不要|无需|不要求)(?:你们|给我|帮我|替我|为我|先|再)*(?:操作|办售后|处理|申请|办理|提交|开单)",
+    'pause':r"(?:暂时|现在|目前|先)?(?:我|我们)?(?:先|暂时)?(?:不|别|不想|不打算|不要|不用)(?:再|提|提起|走|办|申请|安排|发起|进行|做|给我|帮我|替我)*(?:售后|登记|提交|处理|操作|申请|办理|办|开单)|(?:i|we)(?:['’]m|['’]re| am| are) not (?:yet )?(?:ready|prepared|willing|planning) to (?:arrange|start|open|set up|file|send|submit|request|process) (?:anything|(?:an? |the )?(?:case|ticket|request|claim|complaint|return|exchange))(?=[.! ,;]*$)|(?:i|we)(?:['’]m|['’]re| am| are) not (?:asking|requesting) (?:you |anyone )?(?:to )?(?:arrange|do|start|open|set up|file|send|process)(?: (?:that|it|anything|one|this|a case))?|(?:please )?no (?:action|steps|arrangements|requests?)(?: for now| yet| at this (?:point|stage))?|(?:目前|暂时|现在|先)?(?:两项|两个|这两种|这两项|哪一个|哪种|两种)?(?:暂时|先|目前)?(?:都|均)(?:暂时|先)?(?:不用|别|不要|不必|不)(?:处理|申请|办理|办|操作|提交)|(?:please )?(?:no need to|don['’]t|do not) (?:set (?:it|anything) up|start anything|arrange anything|do anything)|(?:please )?leave (?:it|the order|my order) (?:alone|as (?:it is|is)|unchanged)|(?:请|我)?(?:暂时|目前|现在|先)?(?:别|不用|不必|不要|无需|不要求)(?:你们|给我|帮我|替我|为我|先|再)*(?:操作|办售后|处理|申请|办理|提交|开单)",
     'retain':r"(?:i|we)(?:['’]ll| will) (?:hang on to|keep|hold on to) (?:it|them|this|these) (?:for now|for the moment|for a while)|(?:暂时|目前|先)留着",
     'no_call':r"(?:i|we)(?:['’]d| would) (?:prefer|rather) not (?:to )?(?:get|receive|have) (?:a |any )?(?:phone )?calls?|(?:我|我们)?(?:不想|不需要|不用|不希望)(?:再|接到|接|打|收到)*(?:电话回访|电话|来电|回电)|(?:请|先)?(?:不要|不必|别|不用)(?:给我|安排)?电话回访|(?:please )?(?:no (?:phone|telephone) contact|no (?:phone )?call(?:[- ]?back)?s?|do not (?:phone|call|ring) me|don['’]t (?:phone|call|ring) me)|(?:请|先)?(?:不要|不必|不用|别)(?:再|给我|让人|让别人|安排人|安排人员|让客服|让工作人员)*(?:打电话|回电|来电|致电)",
     'no_stock':r"(?:please )?(?:don['’]t|do not) (?:reserve|hold|(?:set|put) (?:aside|(?:anything|it|them|one|any|this|that) aside))|(?:i|we) (?:do not|don['’]t) (?:need|want) (?:one|it|any|this|anything) (?:held|reserved|put aside|set aside)|(?:先|请)?(?:不要|不用|别)(?:先|给我|帮我|替我)*(?:留货|预留|留(?:了|。|，|$))"
 }
 ALREADY={k:re.compile(p,re.I) for k,p in {
+    'email_only':r"\b(?:only|just|prefer).{0,25}\be-?mail\b|\be-?mail\b.{0,20}\bonly\b|只.{0,6}邮件",
     'information':r"\b(?:(?:only|just) (?:asking|checking|looking|providing|sharing|information)|(?:information|advice|details) only|nothing (?:was|has been)|no (?:action|request|arrangements)|haven['’]t (?:submitted|requested|started))\b|只(?:是|要|想|做|需)?(?:了解|咨询|问|查)|暂不办理|未提交|没有提交",
     'defer_purchase':r"(?:未|暂不|不|没)(?:给您|替您|考虑|打算|需要|用|想|再|另|安排|计划|现在|会|购买|单独|有|准备)*(?:购买|买|下单|订购)|\b(?:no|not|don.t|aren.t|without).{0,26}\b(?:buy\w*|order\w*|purchas\w*)\b",
     'defer_exchange':r"(?:未|不会|不|没有|别|暂不|先不)(?:再|给您|帮您|为您|擅自|直接|自行|现在|办理|安排|进行)*(?:换货|换码|更换|换)|(?:haven.t|not|won.t|no ).{0,30}(?:exchange|swap|replace)",
@@ -45,13 +50,14 @@ ALREADY={k:re.compile(p,re.I) for k,p in {
     'no_replacement':r"(?:neither|nothing|no |not |don.t |without |won.t ).{0,40}(?:replac|exchang|swap)|(?:无需|不必|不[用需会]|没有|未).{0,10}(?:替换|换新|更换|换货)",
     'channel':r"(?:only|just|keep|sticking|stay|respond|answer|reply|writing).{0,18}(?:here|in writing|this thread|email)|(?:reply|respond) in writing|written (?:response|reply)|文字|书面|在这里",
     'no_case':r"(?:不|未|没有|别|无需).{0,12}(?:开单|工单|立案|投诉单|登记|建单)|\b(?:nothing|no |not |[a-z]+n['’]t |without ).{0,34}(?:file|open|case|claim|ticket|log|submit)|(?:claim|case|ticket).{0,20}(?:not|n.t) (?:been |be )?(?:opened|filed|created)",
-    'pause':r"不再处理|不提售后|不走售后|不登记|不会(?:做|作|进行|另行|任何|新的)*(?:申请|登记)|(?:haven.t|not|won.t|don.t|didn.t|no).{0,24}(?:file|arrang|start a case|open a case|initiat)|明白.{0,6}(?:先|只是)|暂不|都不办|不办|不做处理|不(?:提交|申请|登记)(?!不行)|不(?:要求|需要|用)(?:您|我们|我)?(?:处理|办理|申请|操作)|不操作|不会.{0,10}(?:操作|处理|申请|提交|办理)|未(?:提交|办理)|没有.{0,8}(?:申请|操作)|先不|先别办|先别处理|尚未|nothing|no (?:review|return|request|exchange|action|application)|not (?:start|set|submit|arrange|been)|won['’]t (?:start|set|arrange|apply|submit|open|make|process|change|take)|(?:order|it) (?:alone|as (?:it is|is)|unchanged)|information only|just (?:asking|information)|don.t want",
+    'pause':r"\b(?:to decide|you decide|think (?:it |this )?over|take your time|hold off|while you decide)\b|不再处理|不提售后|不走售后|不登记|不会(?:做|作|进行|另行|任何|新的)*(?:申请|登记)|(?:haven.t|not|won.t|don.t|didn.t|no).{0,24}(?:file|arrang|start a case|open a case|initiat)|明白.{0,6}(?:先|只是)|暂不|都不办|不办|不做处理|不(?:提交|申请|登记)(?!不行)|不(?:要求|需要|用)(?:您|我们|我)?(?:处理|办理|申请|操作)|不操作|不会.{0,10}(?:操作|处理|申请|提交|办理)|未(?:提交|办理)|没有.{0,8}(?:申请|操作)|先不|先别办|先别处理|尚未|nothing|no (?:review|return|request|exchange|action|application)|not (?:start|set|submit|arrange|been)|won['’]t (?:start|set|arrange|apply|submit|open|make|process|change|take)|(?:order|it) (?:alone|as (?:it is|is)|unchanged)|information only|just (?:asking|information)|don.t want",
     'retain':r"keep|holding on|hang on|留着|留下|暂不",
     'no_pickup':r"(?:未|不|无需|无须|没有).{0,12}(?:取件|取货|揽收)|(?:nothing|no |not |n.t ).{0,28}(?:pickup|collection)",
     'no_call':r"(?:no |won.t |not |don.t |would rather not |without |rather not |prefer not |avoid ).{0,26}(?:phone|calls?|ring)|(?:不|没有|未|不用|无需|避免|拒绝).{0,12}(?:电话|回电|致电|来电)",
     'no_stock':r"reserve|reservation|held|hold|(?:set|put) .{0,20}aside|留货|预留|没有.{0,4}留"
 }.items()}
 CONFIRM_CHOICE={
+ 'email_only':('我明白，您只希望通过邮件沟通。','I understand you’d like a reply by email only.'),
  'information':('明白，您这次只想咨询。','I understand you’re just asking for information at this stage.'),
  'defer_exchange':('我明白，您希望先不办理更换。','I understand you want to wait before making an exchange.'),
  'defer_purchase':('明白，您暂时不打算另买。','I understand you’re not looking to buy anything else right now.'),
@@ -84,10 +90,14 @@ def limits_in(text):
         return ['retain']
     if re.search(r"\b(?:if|unless|except|instead|said|says|told|wrote)\b|如果|要是|改主意|除非|他(?:说|让)|她(?:说|让)|[“”]|\bbut (?:please |do |i want)",text,re.I):
         return []
+    if DELIBERATE.fullmatch(text):
+        return ['pause']
     found=['no_call'] if CALL_LIMIT.search(text) else []
     for k,pattern in CHOICE.items():
         if re.search(r'(?:^|[。！？；，,;.!?]\s*)\s*(?:先|也|还)?(?:'+pattern+r')(?=$|[。？！；，,.!?; ]|了|哈|呀|吧)',text,re.I):
             found.append(k)
+    if 'email_only' in found and 'channel' in found:
+        found.remove('channel')
     if 'information' in found and 'pause' in found:
         found.remove('pause')
     if 'channel' in found and re.search(
@@ -287,7 +297,7 @@ def unnecessary(sentence,previous,selected,route,order):
     return False
 
 
-def title_restriction(subject,body,actions):
+def title_restriction(subject,body,actions,order_id=None):
     """Only literal opt-outs from a title, never a customer authorization or change of state."""
     if (not subject or actions or re.search(
             r'转发|回复[:：]|改主意|改成|还是请|请(?:现在|直接)?(?:帮我)?(?:登记|发起|提交)|[“”"]|'
@@ -295,6 +305,18 @@ def title_restriction(subject,body,actions):
         return
     for part in re.finditer(r'[^,，；;。.!?！？:：]+',subject):
         text=part[0].strip()
+        # Only the order actually bound to this conversation can be routing
+        # metadata. Retain the original subject offsets for every preference.
+        if order_id and text.startswith(order_id+' '):
+            text=text[len(order_id):].lstrip()
+        if (re.fullmatch(CHOICE['no_purchase'],text,re.I) and not re.search(
+                r'还是|改成|需要补发|请.{0,6}(?:补发|重发|寄送|下单)|\b(?:instead|changed my mind|please (?:send|order|ship))\b',body,re.I)):
+            start=part.start()+part[0].index(text)
+            return dict(source='subject',quote=text,start=start,end=start+len(text))
+        if re.fullmatch(EMAIL_ONLY,text,re.I) and not re.search(
+                r'改为|改用|也可以|请打|给我打|\b(?:phone me|call me|text me|either|instead|also contact)\b',body,re.I):
+            start=part.start()+part[0].index(text)
+            return dict(source='subject',quote=text,start=start,end=start+len(text))
         if re.fullmatch(r'(?:请|先|现在|目前|暂时|这次)*(?:别|不|不要|不用|无需|不必)(?:代我|为我|帮我|替我)?(?:登记|开单|建单|开工单|立案|提交申请)|'
                         r'(?:please )?(?:do not|don[’\x27]t|no need to) (?:register|open|file|submit) (?:anything|an? (?:ticket|case|claim|request))',text,re.I):
             start=part.start()+part[0].index(text)

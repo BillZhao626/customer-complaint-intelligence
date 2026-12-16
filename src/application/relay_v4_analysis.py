@@ -52,10 +52,17 @@ class Delta(BaseModel):
     def instruction_read(cls,value,info):
         # A topic name sometimes occupies the read slot. Accept only this
         # documented product synonym. It cannot grant an after-sales capability.
-        if (value=='instruction' and info.data.get('topic')=='instruction' and
+        if (value=='instruction' and
                 info.data.get('subject')=='product' and info.data.get('role')=='question'):
             return 'care'
         return value
+
+    @field_validator('read')
+    @classmethod
+    def requested_read(cls,value,info):
+        # The original tool arguments remain in the trace. An attribute supplied
+        # on background or sentiment is not an instruction to look it up.
+        return 'none' if info.data.get('role') in ('observation','context','praise','preference') else value
 
     @field_validator('topic',mode='before')
     @classmethod
@@ -169,7 +176,7 @@ def compile_delta(raw, turns, spans, order, rows, excluded=(), *, subject=None):
             # First contact can consist solely of a question about reaching a person.
             raw=raw.model_copy(update=dict(items=[Delta(clause=matched[0],role='question',subject='support',
                 sku='',topic='other',tone='neutral',read='none')]))
-    title_limit=scope.title_restriction(subject,current,actions)
+    title_limit=scope.title_restriction(subject,current,actions,(order or {}).get('id'))
     if title_limit:
         limits.append(title_limit)
         links.append(dict(reason='title_opt_out',evidence=title_limit))
@@ -180,6 +187,7 @@ def compile_delta(raw, turns, spans, order, rows, excluded=(), *, subject=None):
     qualifiers={}
     purposes={}
     feelings={}
+    product_preferences=[]
     variant_context={}
     variant_modifiers={}
     care_context={}
@@ -187,12 +195,28 @@ def compile_delta(raw, turns, spans, order, rows, excluded=(), *, subject=None):
     premises={}
     accepted=set()
     linked_clauses=set()
+    reports=support.order_reports(raw.items,spans,order,excluded,now)
+    if reports:
+        items=[]
+        for item in raw.items:
+            if expected:=reports.get(id(item)):
+                item=item.model_copy(update=dict(role='complaint',subject='shipping',read='ordered',
+                    tone='negative',feeling=expected.feeling,topic='wrong_variant'))
+                premises[id(item)]=[spans[expected.clause]]
+                links.append(dict(reason='reported_difference',observed=item.clause,expected=expected.clause))
+            items.append(item)
+        raw=raw.model_copy(update=dict(items=items))
     payments,comparisons=support.payment_links(raw.items,spans,rows,lines,excluded)
     for candidate in raw.items:
         clause=spans[candidate.clause]
-        if support.claimed_purchase(candidate,clause):
+        if owner:=support.past_question(candidate,clause,raw.items):
+            linked_clauses.add(id(candidate))
+            links.append(dict(reason='past_question',clause=candidate.clause,addressee=owner.subject))
+            continue
+        if candidate.subject=='product' and support.claimed_purchase(candidate,clause):
             accepted.add(id(candidate))
-        elif owner:=comparisons.get(id(candidate)) or support.observation_link(candidate,clause,raw.items,spans,len(lines)==1):
+        elif owner:=(comparisons.get(id(candidate)) or support.question_purpose(candidate,clause,raw.items,spans)
+                     or support.observation_link(candidate,clause,raw.items,spans,len(lines)==1)):
             linked_clauses.add(id(candidate))
             premises.setdefault(id(owner),[]).append(clause)
         parent=context_links.question_context(candidate,clause,raw.items,spans,len(lines)==1)
@@ -212,7 +236,8 @@ def compile_delta(raw, turns, spans, order, rows, excluded=(), *, subject=None):
         if peer:
             feelings.setdefault(id(peer),[]).append(spans[d.clause])
     aliases=ground.correction_aliases(raw.items,spans,rows[:old],now)
-    for d in ground.atomic_items(raw.items,spans,single_line=len(lines)==1):
+    scoped=list(operations.policy_items(raw.items,spans,lines,rows,excluded,now,premises,links))
+    for d in ground.atomic_items(scoped,spans):
         known_purchase=id(d) in accepted
         disclaimer=scope.explicit_acceptance(d,spans[d.clause],raw.items,spans)
         if disclaimer:
@@ -244,6 +269,9 @@ def compile_delta(raw, turns, spans, order, rows, excluded=(), *, subject=None):
         clause,affect=ground.evidence(d,spans,now)
         own_words=(d.role=='praise' and ground.separate_view(d,clause,raw.items))
         span=literal_span(d,spans,now,narrow=own_words)
+        if intro:=support.store_intro(d,clause,raw.items,spans,current):
+            span=intro
+            links.append(dict(reason='incident_location',evidence=intro))
         title=context_links.header_evidence(d,subject,clause)
         if context_links.care_context(d,clause,raw.items,spans):
             links.append(dict(reason="care_context",quote=clause["quote"]))
@@ -285,14 +313,16 @@ def compile_delta(raw, turns, spans, order, rows, excluded=(), *, subject=None):
         prev=rows[d.prior-1] if 1<=d.prior<=old else None
         question=d.role=='question'
         if (d.role=='preference' and d.tone in ('positive','neutral') and 'exchange_entry' in actions
-                and d.read=='exchange' and d.clause not in policy_clauses
+                and target(current,d.target) and d.clause not in policy_clauses
                 and not d.prior and d.change=='none'):
             # A selected option belongs to the control and does not attest to an experience.
             if clause not in limits:
                 limits.append(clause)
             links.append(dict(reason='control_choice',quote=clause['quote'],target=target(current,d.target)))
             continue
-        if d.role=='preference' and (d.subject!='product' or d.tone in ('neutral','positive') and d.read=='none'):
+        if d.role=='preference' and (d.subject!='product' or d.tone in ('neutral','positive')):
+            if d.subject=='product' and not d.target and not scope.limits_in(span['quote']):
+                product_preferences.append(span)
             if span not in limits:
                 limits.append(span)
             continue
@@ -303,7 +333,7 @@ def compile_delta(raw, turns, spans, order, rows, excluded=(), *, subject=None):
             links.append(dict(reason='search_context',quote=clause['quote']))
             continue
         contact=(question and d.subject=='support' and 'staff_handoff' in actions and not d.sku
-                and not d.prior and d.change=='none' and d.read=='none' and d.topic=='other'
+                and not d.prior and d.change=='none' and d.read=='none'
                 and operations.handoff_request(d.words or clause['quote']))
         if contact and rows:
             links.append(dict(reason='workflow_control',control='staff_handoff',quote=span['quote']))
@@ -385,7 +415,7 @@ def compile_delta(raw, turns, spans, order, rows, excluded=(), *, subject=None):
             if d.change!='corrected':
                 continue
             if d.subject=='store':
-                span=ground.store_change(span,prev.evidence)
+                span=ground.store_change(span,prev.evidence,d.words)
             if d.role=='update':
                 from src.application.relay_complaint_management import branch_for
                 new_branch=branch_for(dict(source=SOURCES[d.subject],name='',evidence=[span['quote']]))
@@ -436,20 +466,29 @@ def compile_delta(raw, turns, spans, order, rows, excluded=(), *, subject=None):
                 source=d.subject
             if prop=='price' and context_links.EXCHANGE_TERMS.search((title or clause)['quote']):
                 source='after_sales'
-        if d.topic=='missing_part' and line and source=='shipping' and not re.search(
+        if prop!='ordered' and d.topic=='missing_part' and line and source=='shipping' and not re.search(
                 r'快递|配送|整包|空包|carrier|driver|courier|empty parcel',span['quote'],re.I):
             source='product'
-        if d.role=='complaint' and d.topic=='wrong_variant' and line and source in ('product','shipping'):
-            source='shipping'
-            prop='ordered'
+        if d.role=='complaint' and line and source in ('product','shipping'):
+            ordered=support.verify_order(d,clause,raw.items,spans,prop)
+            if ordered:
+                source='shipping'
+                prop='ordered'
+            elif old<d.prior<=len(rows) and prop=='none' and d.change=='none':
+                owner=rows[d.prior-1]
+                if (owner.source==source and owner.kind=='complaint' and owner.event.get('sku')==line['sku']
+                        and owner.event.get('property')=='ordered'):
+                    prop='ordered'
         if source in ('store','support','shipping','billing') and prop=='none':
             line=None
         report=next((r for r in rows if r.kind=='complaint' and r.state=='current'
-                     and r.source=='shipping' and r.topic=='wrong_variant'
+                     and r.source=='shipping' and r.event.get('property')=='ordered'
                      and r.event['line_id']==(line or {}).get('line_id')),None)
         if question and report and prop in ('ordered','spec','dimensions') and (
                 prop=='ordered' or re.search(r"订单|下单|核[对实一下]|ordered|order\b|double.check|paid for",spans[d.clause]['quote'],re.I)):
             report.event['mentions'].append(span)
+            if prop=='ordered' and not authority.DISPATCH_QUERY.search(clause['quote']):
+                report.event['purchase_check']=span
             links.append(dict(quote=span['quote'],concern=report.event['task_id'],reason='verify_report'))
             continue
         # A personal fit report is an observation in the V3 event vocabulary, not an
@@ -479,7 +518,10 @@ def compile_delta(raw, turns, spans, order, rows, excluded=(), *, subject=None):
         size='' if fit else target(current,d.target)
         target_ref=None
         attribute_from=None
+        label=None
         if question and line:
+            if prop=='dimensions' and not bindings.SIZE.fullmatch(size) and (choice:=bindings.measurement_option(clause,line)):
+                size,label=choice
             if not size:
                 size,target_ref=bindings.variant(prop,clause['quote'],rows,oid,line,turn=now,current=current)
             if operations.different_care_predicate(prev,prop,clause):
@@ -503,10 +545,13 @@ def compile_delta(raw, turns, spans, order, rows, excluded=(), *, subject=None):
             tone='neutral'
         if kind=='complaint':
             tone=context_links.expressed(d,clause,tone)
+        if kind=='complaint' or d.role=='observation' and not (disclaimer or known_purchase):
             earlier=ground.related_incident(d,span,rows,old,source,lid)
             if earlier and d.change=='none':
                 if span not in earlier.event['mentions']:
                     earlier.event['mentions'].append(span)
+                if ground.IMPACT_EXTERNAL.search(span['quote']):
+                    earlier.event['consequence']=span
                 earlier.sentiment=combine([earlier.sentiment,tone])
                 links.append(dict(reason='additional_incident_evidence',concern=earlier.event['task_id'],quote=span['quote']))
                 continue
@@ -552,8 +597,11 @@ def compile_delta(raw, turns, spans, order, rows, excluded=(), *, subject=None):
                 links.append(dict(reason='same_subject_praise',concern=same['task_id'],quote=span['quote']))
                 continue
         if kind=='complaint' and anchor in incidents:
-            earlier=incidents[anchor]
-            if d.topic in ('other',earlier.topic):
+            earlier,origin=incidents[anchor]
+            if ground.same_report(origin,d,clause['quote']):
+                earlier.sentiment=combine([earlier.sentiment,tone])
+                if span not in earlier.event['mentions']:
+                    earlier.event['mentions'].append(span)
                 links.append(dict(reason='consequence_of_same_incident',concern=earlier.event['task_id'],quote=span['quote']))
                 continue
         if prev and (obs=='preference')!=(prev.event.get('observation')=='preference'):
@@ -578,16 +626,24 @@ def compile_delta(raw, turns, spans, order, rows, excluded=(), *, subject=None):
                 actor='unknown',sentiment=tone,experience=exp,event=link)
             rows.append(i)
         if kind=='complaint':
-            incidents[anchor]=i
+            if intro:
+                i.event['incident_detail']=clause
+            incidents[anchor]=(i,d)
             if d.change=='corrected' and d.prior:
                 if d.prior<=old and rows[d.prior-1].state=='corrected':
-                    i.event['replaces']=rows[d.prior-1].event['task_id']
+                    original=rows[d.prior-1]
+                    i.event['replaces']=original.event['task_id']
+                    if source==original.source=='store' and original.turn<now:
+                        i.event['previous_report']=original.event.get('incident_detail') or original.event['mentions'][0]
                 replacements[d.prior]=i
                 if span!=clause:
                     i.event['mentions'].append(clause)
         if kind=='praise' and lid:
             appreciations[(source,lid)]=i
         link=i.event
+        if (kind=='complaint' and source=='product' and prop=='none' and not prev
+                and d.change=='none' and (observation:=ground.reported_contrast(clause,d.words))):
+            link['reported_observation']=observation
         if attribute_from:
             link['attribute_from']=attribute_from
         if fit:
@@ -605,12 +661,14 @@ def compile_delta(raw, turns, spans, order, rows, excluded=(), *, subject=None):
             link['location_evidence']=site_context
         if title:
             link['subject_span']=title
+        if label:
+            link['target_evidence']=label
         if target_ref and target_ref['task_id']!=link['task_id']:
             basis=next((s for s in reversed(target_ref['mentions']) if target(s['quote'],size)),None)
             if basis and basis not in link['mentions']:
                 link.update(target_from=target_ref['task_id'],target_evidence=basis)
                 links.append(dict(reason='prior_variant',concern=link['task_id'],from_task=target_ref['task_id']))
-        if kind=='complaint' and d.topic=='wrong_variant' and len(lines)==1:
+        if kind=='complaint' and source=='shipping' and prop=='ordered' and len(lines)==1:
             context=ground.delivery_support(span,spans,now)
             if context and context not in link['mentions']:
                 link['mentions'].append(context)
@@ -691,20 +749,18 @@ def compile_delta(raw, turns, spans, order, rows, excluded=(), *, subject=None):
             link['risk']='safety'
         if not question and kind!='complaint':
             continue
-        # Missing item reports are not by themselves a request to read a manual.
-        # Inspect the description only when it describes components, not simply documentation.
-        if kind=='complaint' and d.topic=='missing_part' and line and prop in ('none','contents'):
-            desc=line.get('description','')
-            catalog=re.sub(r'[^，。；,;.]*(?:说明|手册|说明书|instructions?|manual)[^，。；,;.]*','',desc,flags=re.I)
-            prop='contents' if catalog.strip('，。；,;. ') and ground.PART_OF_SET.search(catalog) else 'none'
-        if (kind=='complaint' and d.topic=='condition' and prop=='contents'
-                and not re.search(r'[?？]|是否|本来|应该|有什么|清单|\b(?:included|contents|supposed to|should|meant to)\b',clause['quote'],re.I)):
-            prop='none'
+        packing=False
+        if kind=='complaint' and line and source=='product' and prop in ('none','contents'):
+            packing=support.packing_report(d,clause,prop)
+            if packing:
+                link['missing_component']=True
+            if prop=='contents' and (not packing or not support.listed_components(line)):
+                prop='none'
         link['property']=prop
         if prop in READS:
             service,mode=READS[prop]
         else:
-            service,mode=('missing' if d.topic=='missing_part' else 'complaint','none')
+            service,mode=('missing' if packing else 'complaint','none')
         focus='exchange_policy' if prop=='exchange' else 'garment_measurement' if prop=='dimensions' and size else 'standard'
         n=LinkedNeed(kind=service,mode='question' if question or prop in READS else 'problem',quote=span['quote'],
             item=line['name'] if line else '',separate=False,variants=[size] if size else [],
@@ -753,8 +809,12 @@ def compile_delta(raw, turns, spans, order, rows, excluded=(), *, subject=None):
     limits=scope.bound_limits(limits,turns,subject)
     choices=scope.action_limits([s for s in limits if s!=title_limit])
     if title_limit:
-        choices.append(dict(action='no_case',evidence=title_limit))
+        typed=scope.limits_in(title_limit['quote'])
+        action=next((a for a in ('email_only','no_purchase','no_case') if a in typed),'no_case')
+        choices.append(dict(action=action,evidence=title_limit))
     plan._delta=dict(limits=limits,choices=choices,actions=sorted(actions),turn=now,changed=sorted(changed),texts=turns)
+    if product_preferences:
+        plan._delta['product_preferences']=product_preferences
     return plan
 
 

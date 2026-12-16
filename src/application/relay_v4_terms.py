@@ -457,6 +457,33 @@ DENIED_WINDOW=re.compile(
     r"(?:退货|换货)(?:的|申请|核查|常规)*(?:期|期限|时限|时间|天数).{0,8}(?:未注明|未提供|未知|没写|不清楚|没列出)",re.I)
 
 
+PERIOD_RELATION=re.compile(
+    r"\b(?:deadlines?|windows?|time limits?|periods?) (?:are |is |aren['’]t |isn['’]t )?(?:not )?(?:the )?(same|equal|identical|different|differ)\b|"
+    r"(?:时限|期限|天数|时间)(?:都|是|并|并非|不|没|完全|并不)*(一样|相同|不同|一致|有区别)",re.I)
+
+
+def unsupported_comparison(body,tasks,facts,reads,order=None):
+    """The relation itself needs two distinct, co-scoped observations."""
+    claims=[m for m in PERIOD_RELATION.finditer(body) if not re.search(
+        r"\b(?:if|whether|cannot confirm|can['’]t confirm)\b[^.!?]*$|(?:是否|能否|不确定|不能确认)[^。！？]*$",
+        body[:m.start()],re.I)]
+    if not claims or not any(t.get('field') in operations.ACTIONS for t in tasks):
+        return False
+    from src.application.relay_v4_contract import period_proof
+    proof=period_proof(tasks,facts,reads,order)
+    if not proof:
+        return True
+    equal=len(set(proof['days'].values()))==1
+    for match in claims:
+        word=match[1] or match[2]
+        affirmative=word.lower() not in ('different','differ','不同','有区别')
+        if re.search(r"\bnot\b|n['’]t\b|不|没|并非",match[0][:-len(word)],re.I):
+            affirmative=not affirmative
+        if affirmative!=equal:
+            return True
+    return False
+
+
 def compared_windows(pieces,tasks,facts,locale,edits):
     """A combined answer is permitted only when both policies support it for that exact item."""
     if len(tasks)!=2 or {t.get('field') for t in tasks}!={'return','exchange'}:

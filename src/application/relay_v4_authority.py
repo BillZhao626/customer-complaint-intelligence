@@ -14,6 +14,12 @@ CALL_TRANSFER=re.compile(r'转接|转(?:了|给|移).{0,4}(?:通话|电话)|(?:�
 def bind(task,link,texts):
     if task.get('kind')!='complaint' or task.get('field')!='none':
         return
+    observation=link.get('reported_observation')
+    if (observation and observation['turn']==len(texts) and task.get('subject')=='product'
+            and observation['quote']==texts[-1][observation['start']:observation['end']]):
+        task.update(words=observation['quote'],authority=dict(actor='customer',cause='unverified',
+                    evidence=observation['quote'],external_action=False),
+                    response='Acknowledge only the observed symptom. Do not validate or rule out explanations.')
     change=link.get('change_span') or {}
     if (task.get('change')=='withdrawn' and change.get('turn')==len(texts)
             and change.get('quote') and texts[-1][change['start']:change['end']]==change['quote']):
@@ -116,6 +122,21 @@ def restrict(sentence,tasks,locale,previous):
             and previous and not re.search(r'抱歉|理解|遗憾|投诉|沟通|对话|sorry|understand|complaint|conversation',sentence,re.I)):
         return ''
     return sentence
+
+
+def diagnosis(body,tasks):
+    """No inspection evidence in this flow. Do not settle a disputed cause either way."""
+    if not any((t.get('authority') or {}).get('cause')=='unverified' for t in tasks):
+        return False
+    for clause in re.split(r'[，,。.!?！？；;\n]',body):
+        if re.search(r'无法|不能|尚不|不确定|难以|未必|还需|不足以|是否|您(?:认为|说|提到)|'
+                     r"\b(?:cannot|can['’]t|unable|unknown|unclear|whether|you said)\b",clause,re.I):
+            continue
+        if re.search(r'(?:是|由|排除|归因于|怪).{1,24}(?:的问题|原因|引起|造成|导致|不当|有误|的错)|'
+                     r'(?:肯定|一定|确定|确实|显然|明显)(?:并非|不是|是由)|'
+                     r"\b(?:caused by|due to|to blame|(?:your|their|user|operator) (?:fault|error)|rule[d]? out)\b",clause,re.I):
+            return True
+    return False
 
 
 def violation(body,tasks):
@@ -332,14 +353,46 @@ DISPATCH_QUERY=re.compile(
     r'\b(?:sent|shipped|dispatched|delivered|received|did you (?:ship|send)|did I receive)\b',re.I)
 
 
-def order_basis(order,record,mentions,turn):
+def order_basis(order,record,mentions,turn,*,disputed=False):
     if record.get('tool')!='get_order' or not record.get('line_counts'):
         return record
-    texts=[s['quote'] for s in mentions if s['turn']==turn and DISPATCH_QUERY.search(s['quote'])]
+    # A disputed line always has two sources, even when the question asks only
+    # about the purchase and does not itself mention a delivery verb.
+    texts=[s['quote'] for s in mentions if s['turn']==turn and (disputed or DISPATCH_QUERY.search(s['quote']))]
     if not texts:
         return record
     from src.application.relay_evidence import project
     return project(order,texts[0],record)
+
+
+def bind_review(item,link,rows):
+    """The policy supplies the material type. The customer's incident supplies its subject."""
+    if item['field']!='evidence' or not item.get('hint') or not link.get('line_id'):
+        return
+    peers=[r for r in rows if r.kind=='complaint' and r.state=='current' and r.source=='product'
+           and r.event['order']==link['order'] and r.event['line_id']==link['line_id']]
+    if len(peers)==1 and peers[0].event.get('missing_component'):
+        reported=peers[0].event
+        link['review_of']=reported['task_id']
+        item['reported_issue']=dict(quote=reported['mentions'][0]['quote'],source='customer',
+            photo_subject='the visible area where the part should be, never the absent part itself')
+
+
+def asserts_parcel(text,tasks):
+    """A purchase supports comparison to reported markings, never confirmation of delivery."""
+    if not any(t.get('parcel')=='NOT_QUERIED' for t in tasks):
+        return False
+    for clause in re.split(r'[;；。!?！？\n]|\.\s+|,\s+(?:so|therefore)\s+',text,flags=re.I):
+        if re.search(r'您(?:提到|说|反映|描述)|无法|不能确认|不能核实|可能|'
+                     r'\b(?:cannot|can[’\x27]t|unable|may|might|seems?|appears?|you (?:said|described|report\w*)|as reported)\b',clause,re.I):
+            continue
+        if re.search(r'\b(?:we|the (?:shop|store)) (?:sent|delivered|shipped|dispatched)\b|'
+                     r'\b(?:you (?:received|got)|delivered|shipped|sent to you)\b.{0,30}\b(?:wrong|different|mismatch\w*|doesn[’\x27]t match|does not match)\b|'
+                     r'\byou (?:received|got) (?:the |a |an )?(?:wrong|different)\b|'
+                     r'(?:我们|店里|商家)(?:确实|已经|给您|给你)*(?:发错|寄错|错发|发了)|'
+                     r'(?:您|你)(?:实际)?收到的.{0,10}(?:不符|不对|不一致|错了|不同)',clause,re.I):
+            return True
+    return False
 
 
 def distinguish_shipment(sentence,tasks,facts,locale):

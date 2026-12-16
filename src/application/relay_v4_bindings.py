@@ -66,6 +66,37 @@ REBASE=re.compile(r'另(?:一|外)|别的|之前买|原来|原先|原码|原单|
                   r"\b(?:another|different|original|ordered|bought|purchased|previous|smaller|larger|bigger|other|instead|switched|changed|new size)\b",re.I)
 
 
+# A display synonym is admissible for a measurement read only. Keep checkout,
+# reservation, stock and price on their existing exact option contracts.
+LABELS={'small':'S','medium':'M','large':'L','extrasmall':'XS','extralarge':'XL',
+        'extraextralarge':'XXL','小码':'S','中码':'M','大码':'L','加大码':'XL','加加大码':'XXL'}
+LABEL=re.compile(r'\b(?:extra[- ]extra[- ]large|extra[- ](?:small|large)|small|medium|large)\b|加{0,2}大码|[中小]码',re.I)
+
+
+def measurement_option(clause,line):
+    """Resolve a single size label modifying the garment. Do not bind a body or component."""
+    from src.application.relay_v4_context import WEARER, measurement_attribute
+    text=clause['quote']
+    labels=list(LABEL.finditer(text))
+    if (line.get('category')!='apparel' or len(labels)!=1 or SIZE.search(text)
+            or AMBIGUOUS.search(text) or WEARER.search(text)
+            or measurement_attribute([clause])!='chest_cm'):
+        return
+    match,=labels
+    before,after=text[:match.start()],text[match.end():]
+    if not match[0].isascii() and re.search(r'换|改|更|偏|比较|最|大一|小一|穿|选|再',before):
+        return
+    if match[0].isascii() and not (
+            re.search(r'\bsize\s*$',before,re.I)
+            or re.match(r'\s+(?:one|size|crew[ -]?neck|t[ -]?shirt|top|shirt|cardigan|jumper|sweater|jacket|hoodie)\b',after,re.I)
+            or re.search(r'\b(?:in|for)\s+(?:a |the )?$',before,re.I) and re.fullmatch(r'[?.! ]*',after)):
+        return
+    key=re.sub('[- ]','',match[0].lower())
+    if key in LABELS:
+        return LABELS[key],dict(quote=match[0],turn=clause['turn'],start=clause['start']+match.start(),
+                                end=clause['start']+match.end())
+
+
 def variant(prop,clause,rows,order,line,*,turn=None,current=''):
     if not line or prop not in ('stock','dimensions','price'):
         return '',None

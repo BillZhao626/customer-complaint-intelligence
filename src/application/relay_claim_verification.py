@@ -129,7 +129,7 @@ def inspect_atom(span, facts, route, order):
     normalized = CONDITIONAL_ATTRIBUTE.sub("does not specify", span)
     reason, dates = fidelity.classify(normalized, facts, route, order)
     action = fidelity.ACTION.search(normalized)
-    if reason == "unbacked_action" and action and NO_WRITE.search(normalized[:action.start()]):
+    if "v4" not in route and reason == "unbacked_action" and action and NO_WRITE.search(normalized[:action.start()]):
         return Atom(span, "negated_write", ()), []
     if reason == "unbacked_action":
         appointments = [f for f in rows if f.get("lookup_state") == "FOUND"

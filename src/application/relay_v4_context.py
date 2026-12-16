@@ -237,17 +237,42 @@ CORRESPONDENCE=re.compile(
     r"(?: with you)? (?:strictly |only |entirely )?(?:in writing|by email|via email|here|in (?:this |the )?(?:thread|chat))\b",re.I)
 
 
+# The speaker of a channel preference is the customer. A writer's future
+# action needs its own authority, even if a customer requested that channel.
+EMAIL_COMMITMENT=re.compile(
+    r"\b(?:i|we)(?:['’]ll| will| shall) (?:only )?(?:reply|respond|answer|contact you) (?:only )?(?:by|via) e-?mail\b",re.I)
+
+
 def correspondence(sentence,state,locale):
-    from src.application.relay_v4_scope import limits_in
+    from src.application.relay_v4_scope import action_limits, CONFIRM_CHOICE
+    evidence=state.get('choices')
+    if evidence is None:  # older stored trace
+        evidence=action_limits(state.get('limits',[]))
+    choices={v['action'] for v in evidence}
+    if locale=='en' and 'email_only' in choices and (claim:=EMAIL_COMMITMENT.search(sentence)):
+        # Recast a complete channel statement only. Preserve all prior
+        # assertions and reject any unrecognised conjunction or timing.
+        tail=sentence[claim.end():].strip(' .!')
+        protected=re.fullmatch(r"(?:only )?and (?:i |we )?(?:won['’]t|will not) ask for your (?:phone|telephone) number",tail,re.I)
+        if protected or tail.lower() in ('','only'):
+            head=re.sub(r',? (?:and|so)$','',sentence[:claim.start()].strip(),flags=re.I).rstrip(', ')
+            if not head or re.match(r'^(?:i|we|thank|sorry|that|as)\b',head,re.I):
+                ack=CONFIRM_CHOICE['email_only'][1]
+                if re.fullmatch(r"I understand you(?:['’]d| would) like .+",head,re.I):
+                    ack=head+' and prefer a reply by email only.'
+                    head=''
+                if protected:
+                    ack+=' No phone number is needed for this reply.'
+                return (head+'. ' if head else '')+ack
     if locale=='en' and (tail:=CORRESPONDENCE.search(sentence)):
         ending=sentence[tail.end():].strip(' .!,')
-        channel=any('channel' in limits_in(s['quote']) for s in state.get('limits',[]))
+        channel=choices & {'channel','email_only'}
         if channel and re.fullmatch(r'(?:only|as (?:you (?:asked|requested)|requested))?',ending,re.I):
             head=re.sub(r',? (?:and|so)$','',sentence[:tail.start()].strip(),flags=re.I).rstrip(', ')
             # Keep every preceding assertion for the full guard, never drop an action.
             if not head or re.match(r"^(?:i|we|thank|sorry|that|as)",head,re.I):
                 opening=head+'. ' if head else ''
-                if any('no_call' in limits_in(s['quote']) for s in state.get('limits',[])):
+                if 'no_call' in choices:
                     return opening+'I understand you prefer a written response without a phone call.'
                 return opening+'I understand you prefer a written response.'
     if (tail:=phone_guarantee(sentence)) and not sentence[tail.end():].strip(' 。！.!'):
@@ -255,18 +280,18 @@ def correspondence(sentence,state,locale):
         safe_ack=re.fullmatch(
             r'(?:我|我们|这边|明白|理解|好的|您|你|说|表示|提到|要求|希望|不|要|想|需要|再次|接到|接|电话|回访|回电|来电|联系|打扰|了|已经|已|记下|了解|都|也|，|,| )*',
             prefix)
-        if (not prefix or locale=='zh' and safe_ack and re.search(r'电话|回电|来电',prefix)) and any(
-                'no_call' in limits_in(s['quote']) for s in state.get('limits',[])):
+        if (not prefix or locale=='zh' and safe_ack and re.search(r'电话|回电|来电',prefix)) and 'no_call' in choices:
             return ('我明白您不希望接到电话。' if locale=='zh' else 'I understand you don’t want a call.')
     if locale=='zh' and (tail:=FUTURE_CHANNEL.search(sentence)) and not sentence[tail.end():].strip(' 。！'):
         # Preserve a self-contained acknowledgement, without adopting a future schedule.
         before=sentence[:tail.start()].rstrip('，, ')
         if (re.fullmatch(r'您(?:不想|不需要|不希望|希望|要求)(?:接到|收到|用|通过)?(?:电话|回电|来电|联系|回访|邮件|书面|回复|沟通|答复|文字|再|接)+[，,](?:我|我们)(?:明白|理解|了解)',before)
-                and any(limits_in(span['quote']) for span in state.get('limits',[]))):
+                and choices):
             return before+'。'
     if locale!='zh' or not WRITTEN_ONLY.fullmatch(sentence.strip()):
         return sentence
-    choices={k for span in state.get('limits',[]) for k in limits_in(span['quote'])}
+    if 'email_only' in choices:
+        return CONFIRM_CHOICE['email_only'][0]
     if 'channel' in choices:
         if 'no_call' in choices:
             return '您希望只用文字回复，不接电话，我明白。'
@@ -623,16 +648,14 @@ def question_context(d,clause,items,spans,single_line):
         return
     text=clause['quote']
     if d.role=='question':
-        if d.read not in ('none','ordered','spec') or d.topic!='other' or not OPEN_TOPIC.fullmatch(text) or INDEPENDENT.search(text):
+        if d.read not in ('none','ordered','spec') or not OPEN_TOPIC.fullmatch(text) or INDEPENDENT.search(text):
             return
         fields={d.read} if d.read=='ordered' else None
     elif d.role=='observation':
-        if d.topic not in ('condition','other') or d.read not in ('none','spec','material','contents'):
-            return
         if re.search(r'磨损|破|少了|缺[件少失]|少[一了]|掉[皮色漆]|松动|松了|损坏|断|污|瑕疵|脱落|漏|不对|不符|不正常|接受|发错|'
                      r'\b(?:bent|faded|cracked|patched|old|used|fake|bad|dirty|awful|unfinished|discolou?red|damaged|wrong|different|broken|missing|torn|loose|stain|scratched|leak|crack|defect|accepted|despite)\b',text,re.I):
             return
-        if re.search(r"\b(?:looks?|appears?|seems?) (?:to be |like )?(?:[a-z]{1,18}[- ]){0,2}[a-z]{1,18}[. ]*$|看[起上]来(?:像|是|有点像).{1,10}[。 ]*$",text,re.I) and d.read in ('material','spec'):
+        if re.search(r"\b(?:looks?|appears?|seems?) (?:to be |like )?(?:[a-z]{1,18}[- ]){0,2}[a-z]{1,18}[. ]*$|看[起上]来(?:像|是|有点像).{1,10}[。 ]*$",text,re.I):
             fields={'material','spec'}
         elif re.search(r'(?:[盒袋箱包]里|[从把].{0,7}[盒袋箱包]).{1,17}(?:散落|掉出来|撒出来|倒出来)|'
                        r'\b(?:spilled|fell) out of (?:the|my|our) (?:box|case|bag|packet)\b',text,re.I):
